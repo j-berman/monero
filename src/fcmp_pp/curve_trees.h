@@ -54,30 +54,6 @@ struct LayerExtension final
     std::vector<typename C::Point> hashes;
 };
 
-// Useful metadata for growing a layer
-struct GrowLayerInstructions final
-{
-    // The max chunk width of children used to hash into a parent
-    std::size_t parent_chunk_width{0};
-
-    // Total parents refers to the total number of hashes of chunks of children
-    uint64_t old_total_parents{0};
-    uint64_t new_total_parents{0};
-
-    // When updating the tree, we use this boolean to know when we'll need to use the tree's existing old root in order
-    // to set a new layer after that root
-    // - We'll need to be sure the old root gets hashed when setting the next layer
-    bool setting_next_layer_after_old_root{false};
-    // When the last child in the child layer changes, we'll need to use its old value to update its parent hash
-    bool need_old_last_child{false};
-    // When the last parent in the layer changes, we'll need to use its old value to update itself
-    bool need_old_last_parent{false};
-
-    // The first chunk that needs to be updated's first child's offset within that chunk
-    std::size_t start_offset{0};
-    // The parent's starting index in the layer
-    uint64_t next_parent_start_index{0};
-};
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // Hash a chunk of new children
@@ -186,17 +162,6 @@ private:
     void outputs_to_leaves(std::vector<UnifiedOutput> &&new_outputs,
         std::vector<typename C1::Scalar> &flattened_leaves_out,
         std::vector<UnifiedOutput> &valid_outputs_out) const;
-
-    // Helper function used to set the next layer extension used to grow the next layer in the tree
-    // - for example, if we just grew the parent layer after the leaf layer, the "next layer" would be the grandparent
-    //   layer of the leaf layer
-    GrowLayerInstructions set_next_layer_extension(
-        const GrowLayerInstructions &prev_layer_instructions,
-        const bool parent_is_c2,
-        const LastHashes &last_hashes,
-        std::size_t &c1_last_idx_inout,
-        std::size_t &c2_last_idx_inout,
-        TreeExtension &tree_extension_inout) const;
 
 //private state
 private:

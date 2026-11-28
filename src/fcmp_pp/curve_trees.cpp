@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace
 {
@@ -153,36 +154,6 @@ std::shared_ptr<CurveTreesV1> curve_trees_v1(const std::size_t selene_chunk_widt
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // Static functions
-//----------------------------------------------------------------------------------------------------------------------
-// After hashing a layer of children points, convert those children x-coordinates into their respective cycle
-// scalars, and prepare them to be hashed for the next layer
-template<typename C_CHILD, typename C_PARENT>
-static std::vector<typename C_PARENT::Scalar> next_child_scalars_from_children(const std::unique_ptr<C_CHILD> &c_child,
-    const typename C_CHILD::Point *last_root,
-    const LayerExtension<C_CHILD> &children)
-{
-    std::vector<typename C_PARENT::Scalar> child_scalars_out;
-    child_scalars_out.reserve(1 + children.hashes.size());
-
-    // If the existing root layer will become a middle layer, then we need to include the existing root as a normal
-    // layer node and hash it.
-    if (last_root != nullptr)
-    {
-        // If the children don't already include the existing root, then we need to include it to be hashed
-        // - the children would include the existing root already if the existing root was updated in the child
-        // layer (the start_idx would be 0)
-        if (children.start_idx > 0)
-        {
-            MTRACE("Updating root layer and including the existing root in next children");
-            child_scalars_out.emplace_back(c_child->point_to_cycle_scalar(*last_root));
-        }
-    }
-
-    // Convert child points to scalars
-    tower_cycle::extend_scalars_from_cycle_points<C_CHILD, C_PARENT>(c_child, children.hashes, child_scalars_out);
-
-    return child_scalars_out;
-};
 //----------------------------------------------------------------------------------------------------------------------
 template<typename C>
 static void hash_first_chunk(const std::unique_ptr<C> &curve,
@@ -347,234 +318,38 @@ static LayerExtension<C> hash_children_chunks(const std::unique_ptr<C> &curve,
     return parents_out;
 };
 //----------------------------------------------------------------------------------------------------------------------
-static GrowLayerInstructions get_grow_layer_instructions(const uint64_t old_total_children,
-    const uint64_t new_total_children,
-    const std::size_t parent_chunk_width,
-    const bool last_child_will_change)
-{
-    // 1. Check pre-conditions on total number of children
-    // - If there's only 1 old child, it must be the old root, and we must be setting a new parent layer after old root
-    const bool setting_next_layer_after_old_root = old_total_children == 1;
-    if (setting_next_layer_after_old_root)
-    {
-        CHECK_AND_ASSERT_THROW_MES(new_total_children > old_total_children,
-            "new_total_children must be > old_total_children when setting next layer after old root");
-    }
-    else
-    {
-        CHECK_AND_ASSERT_THROW_MES(new_total_children >= old_total_children,
-            "new_total_children must be >= old_total_children");
-    }
-
-    // 2. Calculate old and new total number of parents using totals for children
-    // If there's only 1 child, then it must be the old root and thus it would have no old parents
-    const uint64_t old_total_parents = old_total_children > 1
-        ? (1 + ((old_total_children - 1) / parent_chunk_width))
-        : 0;
-    const uint64_t new_total_parents = 1 + ((new_total_children - 1) / parent_chunk_width);
-
-    // 3. Check pre-conditions on total number of parents
-    CHECK_AND_ASSERT_THROW_MES(new_total_parents >= old_total_parents,
-        "new_total_parents must be >= old_total_parents");
-    CHECK_AND_ASSERT_THROW_MES(new_total_parents < new_total_children,
-        "new_total_parents must be < new_total_children");
-
-    if (setting_next_layer_after_old_root)
-    {
-        CHECK_AND_ASSERT_THROW_MES(old_total_parents == 0,
-            "old_total_parents expected to be 0 when setting next layer after old root");
-    }
-
-    // 4. Set the current offset in the last chunk
-    // - Note: this value starts at the last child in the last chunk, but it might need to be decremented by 1 if we're
-    //   changing that last child
-    std::size_t offset = old_total_parents > 0
-        ? (old_total_children % parent_chunk_width)
-        : 0;
-
-    // 5. Check if the last chunk is full
-    const bool last_chunk_is_full = old_total_parents > 0 && offset == 0;
-
-    // 6. When the last child changes, we'll need to use its old value to update the parent
-    // - We only care if the child has a parent, otherwise we won't need the child's old value to update the parent
-    //   (since there is no parent to update)
-    const bool need_old_last_child = old_total_parents > 0 && last_child_will_change;
-
-    // 7. If we're changing the last child, we need to subtract the offset by 1 to account for that child
-    if (need_old_last_child)
-    {
-        CHECK_AND_ASSERT_THROW_MES(old_total_children > 0, "no old children but last child is supposed to change");
-
-        // If the chunk is full, must subtract the chunk width by 1
-        offset = offset == 0 ? (parent_chunk_width - 1) : (offset - 1);
-    }
-
-    // 8. When the last parent changes, we'll need to use its old value to update itself
-    const bool adding_members_to_existing_last_chunk = old_total_parents > 0 && !last_chunk_is_full
-        && new_total_children > old_total_children;
-    const bool need_old_last_parent                  = need_old_last_child || adding_members_to_existing_last_chunk;
-
-    // 9. Set the next parent's start index
-    uint64_t next_parent_start_index = old_total_parents;
-    if (need_old_last_parent)
-    {
-        // If we're updating the last parent, we need to bring the starting parent index back 1
-        CHECK_AND_ASSERT_THROW_MES(old_total_parents > 0, "no old parents but last parent is supposed to change1");
-        --next_parent_start_index;
-    }
-
-    // Done
-    MTRACE("parent_chunk_width: "                   << parent_chunk_width
-        << " , old_total_children: "                << old_total_children
-        << " , new_total_children: "                << new_total_children
-        << " , old_total_parents: "                 << old_total_parents
-        << " , new_total_parents: "                 << new_total_parents
-        << " , setting_next_layer_after_old_root: " << setting_next_layer_after_old_root
-        << " , need_old_last_child: "               << need_old_last_child
-        << " , need_old_last_parent: "              << need_old_last_parent
-        << " , start_offset: "                      << offset
-        << " , next_parent_start_index: "           << next_parent_start_index);
-
-    return GrowLayerInstructions{
-            .parent_chunk_width                = parent_chunk_width,
-            .old_total_parents                 = old_total_parents,
-            .new_total_parents                 = new_total_parents,
-            .setting_next_layer_after_old_root = setting_next_layer_after_old_root,
-            .need_old_last_child               = need_old_last_child,
-            .need_old_last_parent              = need_old_last_parent,
-            .start_offset                      = offset,
-            .next_parent_start_index           = next_parent_start_index,
-        };
-
-};
-//----------------------------------------------------------------------------------------------------------------------
-static GrowLayerInstructions get_leaf_layer_grow_instructions(const uint64_t old_n_leaf_tuples,
-    const uint64_t new_n_leaf_tuples,
-    const std::size_t leaf_tuple_size,
-    const std::size_t leaf_layer_chunk_width)
-{
-    CHECK_AND_ASSERT_THROW_MES(leaf_tuple_size && leaf_layer_chunk_width % leaf_tuple_size == 0,
-        "unexpected leaf size params");
-
-    // The leaf layer can never be the root layer
-    const bool setting_next_layer_after_old_root = false;
-
-    const uint64_t old_total_children = old_n_leaf_tuples * leaf_tuple_size;
-    const uint64_t new_total_children = (old_n_leaf_tuples + new_n_leaf_tuples) * leaf_tuple_size;
-
-    const uint64_t old_total_parents = old_total_children > 0
-        ? (1 + ((old_total_children - 1) / leaf_layer_chunk_width))
-        : 0;
-    const uint64_t new_total_parents = 1 + ((new_total_children - 1) / leaf_layer_chunk_width);
-
-    CHECK_AND_ASSERT_THROW_MES(new_total_children >= old_total_children,
-        "new_total_children must be >= old_total_children");
-    CHECK_AND_ASSERT_THROW_MES(new_total_parents >= old_total_parents,
-        "new_total_parents must be >= old_total_parents");
-
-    // Since leaf layer is append-only, no leaf can ever change and we'll never need an old leaf
-    const bool need_old_last_child = false;
-
-    const std::size_t offset = old_total_children % leaf_layer_chunk_width;
-
-    const bool last_chunk_is_full                    = old_total_parents > 0 && offset == 0;
-    const bool adding_members_to_existing_last_chunk = old_total_parents > 0 && !last_chunk_is_full
-        && new_total_children > old_total_children;
-    const bool need_old_last_parent                  = adding_members_to_existing_last_chunk;
-
-    uint64_t next_parent_start_index = old_total_parents;
-    if (need_old_last_parent)
-    {
-        // If we're updating the last parent, we need to bring the starting parent index back 1
-        CHECK_AND_ASSERT_THROW_MES(old_total_parents > 0, "No old parents but last parent is supposed to change");
-        --next_parent_start_index;
-    }
-
-    MTRACE("parent_chunk_width: "                   << leaf_layer_chunk_width
-        << " , old_total_children: "                << old_total_children
-        << " , new_total_children: "                << new_total_children
-        << " , old_total_parents: "                 << old_total_parents
-        << " , new_total_parents: "                 << new_total_parents
-        << " , setting_next_layer_after_old_root: " << setting_next_layer_after_old_root
-        << " , need_old_last_child: "               << need_old_last_child
-        << " , need_old_last_parent: "              << need_old_last_parent
-        << " , start_offset: "                      << offset
-        << " , next_parent_start_index: "           << next_parent_start_index);
-
-    return GrowLayerInstructions{
-            .parent_chunk_width                = leaf_layer_chunk_width,
-            .old_total_parents                 = old_total_parents,
-            .new_total_parents                 = new_total_parents,
-            .setting_next_layer_after_old_root = setting_next_layer_after_old_root,
-            .need_old_last_child               = need_old_last_child,
-            .need_old_last_parent              = need_old_last_parent,
-            .start_offset                      = offset,
-            .next_parent_start_index           = next_parent_start_index,
-        };
-};
-//----------------------------------------------------------------------------------------------------------------------
-// Helper function used to get the next layer extension used to grow the next layer in the tree
-// - for example, if we just grew the parent layer after the leaf layer, the "next layer" would be the grandparent
-//   layer of the leaf layer
+// Each extension overwrites at most the old rightmost child, then appends.
 template<typename C_CHILD, typename C_PARENT>
-static LayerExtension<C_PARENT> get_next_layer_extension(const std::unique_ptr<C_CHILD> &c_child,
-    const std::unique_ptr<C_PARENT> &c_parent,
-    const GrowLayerInstructions &grow_layer_instructions,
-    const std::vector<typename C_CHILD::Point> &child_last_hashes,
-    const std::vector<typename C_PARENT::Point> &parent_last_hashes,
-    const std::vector<LayerExtension<C_CHILD>> &child_layer_extensions,
-    const std::size_t active_child_idx,
-    const std::size_t active_parent_idx)
+static LayerExtension<C_PARENT> get_next_layer_extension(const std::unique_ptr<C_CHILD> &child_curve,
+    const std::unique_ptr<C_PARENT> &parent_curve,
+    const LayerExtension<C_CHILD> &children,
+    uint64_t old_child_count, uint64_t old_parent_count, std::size_t width,
+    const std::vector<typename C_CHILD::Point> &child_edge, std::size_t child_edge_idx,
+    const std::vector<typename C_PARENT::Point> &parent_edge, std::size_t parent_edge_idx)
 {
-    const auto *child_last_hash = (active_child_idx >= child_last_hashes.size())
-        ? nullptr
-        : &child_last_hashes[active_child_idx];
+    uint64_t first_child = children.start_idx;
+    CHECK_AND_ASSERT_THROW_MES(first_child == old_child_count ||
+        (old_child_count > 0 && first_child == old_child_count - 1), "unexpected child extension start");
 
-    const auto *parent_last_hash = (active_parent_idx >= parent_last_hashes.size())
-        ? nullptr
-        : &parent_last_hashes[active_parent_idx];
-
-    // Pre-conditions
-    CHECK_AND_ASSERT_THROW_MES(active_child_idx < child_layer_extensions.size(), "missing child layer");
-    const auto &child_extension = child_layer_extensions[active_child_idx];
-
-    if (grow_layer_instructions.setting_next_layer_after_old_root)
+    std::vector<typename C_PARENT::Scalar> scalars;
+    // An unchanged old root is outside the suffix, but belongs in the new parent at slot zero.
+    if (old_parent_count == 0 && first_child == 1)
     {
-        CHECK_AND_ASSERT_THROW_MES((active_child_idx + 1) == child_last_hashes.size(),
-            "unexpected last updated child idx");
-        CHECK_AND_ASSERT_THROW_MES(child_last_hash != nullptr, "missing last child when setting layer after old root");
+        scalars.push_back(child_curve->point_to_cycle_scalar(child_edge.at(child_edge_idx)));
+        first_child = 0;
     }
+    tower_cycle::extend_scalars_from_cycle_points<C_CHILD, C_PARENT>(child_curve, children.hashes, scalars);
 
-    const auto child_scalars = next_child_scalars_from_children<C_CHILD, C_PARENT>(c_child,
-        grow_layer_instructions.setting_next_layer_after_old_root ? child_last_hash : nullptr,
-        child_extension);
+    const uint64_t first_parent = first_child / width;
+    const bool update_parent = first_parent < old_parent_count;
+    const bool replace_child = update_parent && first_child < old_child_count;
+    typename C_PARENT::Scalar old_child;
+    if (replace_child)
+        old_child = child_curve->point_to_cycle_scalar(child_edge.at(child_edge_idx));
 
-    if (grow_layer_instructions.need_old_last_parent)
-        CHECK_AND_ASSERT_THROW_MES(parent_last_hash != nullptr, "missing last parent");
-
-    typename C_PARENT::Scalar last_child_scalar;
-    if (grow_layer_instructions.need_old_last_child)
-    {
-        CHECK_AND_ASSERT_THROW_MES(child_last_hash != nullptr, "missing last child");
-        last_child_scalar = c_child->point_to_cycle_scalar(*child_last_hash);
-    }
-
-    // Do the hashing
-    LayerExtension<C_PARENT> layer_extension = hash_children_chunks(
-            c_parent,
-            grow_layer_instructions.need_old_last_child ? &last_child_scalar : nullptr,
-            grow_layer_instructions.need_old_last_parent ? parent_last_hash : nullptr,
-            grow_layer_instructions.start_offset,
-            grow_layer_instructions.next_parent_start_index,
-            child_scalars,
-            grow_layer_instructions.parent_chunk_width
-        );
-
-    CHECK_AND_ASSERT_THROW_MES((layer_extension.start_idx + layer_extension.hashes.size()) ==
-        grow_layer_instructions.new_total_parents,
-        "unexpected num parents extended");
-
-    return layer_extension;
+    return hash_children_chunks(parent_curve, replace_child ? &old_child : nullptr,
+        update_parent ? &parent_edge.at(parent_edge_idx) : nullptr,
+        first_child % width, first_parent, scalars, width);
 }
 //----------------------------------------------------------------------------------------------------------------------
 static PreLeafTuple output_tuple_to_pre_leaf_tuple(const OutputTuple &o)
@@ -683,8 +458,9 @@ typename CurveTrees<C1, C2>::TreeExtension CurveTrees<C1, C2>::get_tree_extensio
     TreeExtension tree_extension;
     tree_extension.leaves.start_idx = old_n_leaf_tuples;
 
-    CHECK_AND_ASSERT_THROW_MES((existing_last_hashes.c1_last_hashes.size() + existing_last_hashes.c2_last_hashes.size())
-        == this->n_layers(old_n_leaf_tuples), "unexpected number of last hashes");
+    const auto old_layers = this->n_elems_per_layer(old_n_leaf_tuples);
+    CHECK_AND_ASSERT_THROW_MES(existing_last_hashes.c1_last_hashes.size() == (old_layers.size() + 1) / 2 &&
+        existing_last_hashes.c2_last_hashes.size() == old_layers.size() / 2, "unexpected number of last hashes");
 
     if (new_outputs.empty())
         return tree_extension;
@@ -725,58 +501,47 @@ typename CurveTrees<C1, C2>::TreeExtension CurveTrees<C1, C2>::get_tree_extensio
     TIME_MEASURE_START(hashing_leaves);
 
     MTRACE("Getting extension for layer 0");
-    auto grow_layer_instructions = get_leaf_layer_grow_instructions(
-        old_n_leaf_tuples,
-        tree_extension.leaves.tuples.size(),
-        LEAF_TUPLE_SIZE,
-        m_leaf_layer_chunk_width);
+    const auto added = tree_extension.leaves.tuples.size();
+    CHECK_AND_ASSERT_THROW_MES(added <= std::numeric_limits<uint64_t>::max() - old_n_leaf_tuples,
+        "leaf count overflow");
+    const auto new_layers = this->n_elems_per_layer(old_n_leaf_tuples + added);
+    const std::size_t leaf_slot = old_n_leaf_tuples % m_c1_width;
+    auto &c1_layers = tree_extension.c1_layer_extensions;
+    auto &c2_layers = tree_extension.c2_layer_extensions;
+    const auto &c1_edge = existing_last_hashes.c1_last_hashes;
+    const auto &c2_edge = existing_last_hashes.c2_last_hashes;
 
-    if (grow_layer_instructions.need_old_last_parent)
-        CHECK_AND_ASSERT_THROW_MES(!existing_last_hashes.c1_last_hashes.empty(), "missing last c1 parent");
-
-    // Hash the leaf layer
-    auto leaf_parents = hash_children_chunks(m_c1,
-            nullptr, // We never need the old last child from leaf layer because the leaf layer is always append-only
-            grow_layer_instructions.need_old_last_parent ? &existing_last_hashes.c1_last_hashes[0] : nullptr,
-            grow_layer_instructions.start_offset,
-            grow_layer_instructions.next_parent_start_index,
-            flattened_leaves,
-            m_leaf_layer_chunk_width
-        );
+    c1_layers.push_back(hash_children_chunks(m_c1, nullptr, leaf_slot ? &c1_edge.at(0) : nullptr,
+        leaf_slot * LEAF_TUPLE_SIZE, old_n_leaf_tuples / m_c1_width, flattened_leaves, m_leaf_layer_chunk_width));
     TIME_MEASURE_FINISH(hashing_leaves);
 
-    CHECK_AND_ASSERT_THROW_MES(
-        (leaf_parents.start_idx + leaf_parents.hashes.size()) == grow_layer_instructions.new_total_parents,
-        "unexpected num leaf parents extended");
-
-    tree_extension.c1_layer_extensions.emplace_back(std::move(leaf_parents));
-
-    // Alternate between hashing c1 children, c2 children, c1, c2, ...
-    bool parent_is_c2 = true;
-
-    std::size_t c1_last_idx = 0;
-    std::size_t c2_last_idx = 0;
-    TIME_MEASURE_START(hashing_layers);
-    while (grow_layer_instructions.new_total_parents > 1)
+    const auto check_suffix = [&](const auto &extension, std::size_t layer)
     {
-        MTRACE("Getting extension for layer " << (c1_last_idx + c2_last_idx + 1));
+        CHECK_AND_ASSERT_THROW_MES(extension.start_idx <= new_layers[layer] &&
+            extension.hashes.size() == new_layers[layer] - extension.start_idx, "unexpected layer extension size");
+    };
+    check_suffix(c1_layers.back(), 0);
 
-        const uint64_t new_total_children = grow_layer_instructions.new_total_parents;
+    TIME_MEASURE_START(hashing_layers);
+    for (std::size_t layer = 1; layer < new_layers.size(); ++layer)
+    {
+        const uint64_t old_children = layer - 1 < old_layers.size() ? old_layers[layer - 1] : 0;
+        const uint64_t old_parents = layer < old_layers.size() ? old_layers[layer] : 0;
+        const std::size_t child_idx = (layer - 1) / 2;
+        const std::size_t parent_idx = layer / 2;
 
-        grow_layer_instructions = this->set_next_layer_extension(
-                grow_layer_instructions,
-                parent_is_c2,
-                existing_last_hashes,
-                c1_last_idx,
-                c2_last_idx,
-                tree_extension
-            );
-
-        // Sanity check to make sure we're making progress to exit the while loop
-        CHECK_AND_ASSERT_THROW_MES(grow_layer_instructions.new_total_parents < new_total_children,
-            "expect fewer parents than children in every layer");
-
-        parent_is_c2 = !parent_is_c2;
+        if (layer % 2)
+        {
+            c2_layers.push_back(get_next_layer_extension(m_c1, m_c2, c1_layers.back(),
+                old_children, old_parents, m_c2_width, c1_edge, child_idx, c2_edge, parent_idx));
+            check_suffix(c2_layers.back(), layer);
+        }
+        else
+        {
+            c1_layers.push_back(get_next_layer_extension(m_c2, m_c1, c2_layers.back(),
+                old_children, old_parents, m_c1_width, c2_edge, child_idx, c1_edge, parent_idx));
+            check_suffix(c1_layers.back(), layer);
+        }
     }
     TIME_MEASURE_FINISH(hashing_layers);
 
@@ -990,66 +755,6 @@ void CurveTrees<C1, C2>::outputs_to_leaves(std::vector<UnifiedOutput> &&new_outp
         << " , batch invert: "            << m_batch_invert_ms / 1000
         << " , get selene scalars: "      << m_get_selene_scalars_ms / 1000);
 }
-//----------------------------------------------------------------------------------------------------------------------
-template<typename C1, typename C2>
-GrowLayerInstructions CurveTrees<C1, C2>::set_next_layer_extension(
-    const GrowLayerInstructions &prev_layer_instructions,
-    const bool parent_is_c2,
-    const LastHashes &last_hashes,
-    std::size_t &c1_last_idx_inout,
-    std::size_t &c2_last_idx_inout,
-    TreeExtension &tree_extension_inout) const
-{
-    const auto &c1_last_hashes = last_hashes.c1_last_hashes;
-    const auto &c2_last_hashes = last_hashes.c2_last_hashes;
-
-    auto &c1_layer_extensions_out = tree_extension_inout.c1_layer_extensions;
-    auto &c2_layer_extensions_out = tree_extension_inout.c2_layer_extensions;
-
-    const std::size_t parent_chunk_width = parent_is_c2 ? m_c2_width : m_c1_width;
-
-    const auto grow_layer_instructions = get_grow_layer_instructions(
-            prev_layer_instructions.old_total_parents,
-            prev_layer_instructions.new_total_parents,
-            parent_chunk_width,
-            prev_layer_instructions.need_old_last_parent
-        );
-
-    if (parent_is_c2)
-    {
-        auto c2_layer_extension = get_next_layer_extension<C1, C2>(
-                m_c1,
-                m_c2,
-                grow_layer_instructions,
-                c1_last_hashes,
-                c2_last_hashes,
-                c1_layer_extensions_out,
-                c1_last_idx_inout,
-                c2_last_idx_inout
-            );
-
-        c2_layer_extensions_out.emplace_back(std::move(c2_layer_extension));
-        ++c1_last_idx_inout;
-    }
-    else
-    {
-        auto c1_layer_extension = get_next_layer_extension<C2, C1>(
-                m_c2,
-                m_c1,
-                grow_layer_instructions,
-                c2_last_hashes,
-                c1_last_hashes,
-                c2_layer_extensions_out,
-                c2_last_idx_inout,
-                c1_last_idx_inout
-            );
-
-        c1_layer_extensions_out.emplace_back(std::move(c1_layer_extension));
-        ++c2_last_idx_inout;
-    }
-
-    return grow_layer_instructions;
-};
 //----------------------------------------------------------------------------------------------------------------------
 template<typename C1, typename C2>
 std::vector<uint64_t> CurveTrees<C1, C2>::n_elems_per_layer(const uint64_t n_leaf_tuples) const
