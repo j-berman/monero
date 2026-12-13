@@ -121,35 +121,35 @@ Helios::Point Helios::hash_grow(
     return hash;
 }
 //----------------------------------------------------------------------------------------------------------------------
-crypto::ec_scalar Selene::to_bytes(const Selene::Scalar &scalar) const
+crypto::ec_scalar_384 Selene::to_bytes(const Selene::Scalar &scalar) const
 {
-    crypto::ec_scalar res;
+    crypto::ec_scalar_384 res;
     ::selene_scalar_to_bytes(&scalar, ::to_bytes(res));
     return res;
 }
 //----------------------------------------------------------------------------------------------------------------------
-crypto::ec_scalar Helios::to_bytes(const Helios::Scalar &scalar) const
+crypto::ec_scalar_384 Helios::to_bytes(const Helios::Scalar &scalar) const
 {
-    crypto::ec_scalar res;
+    crypto::ec_scalar_384 res;
     ::helios_scalar_to_bytes(&scalar, ::to_bytes(res));
     return res;
 }
 //----------------------------------------------------------------------------------------------------------------------
-crypto::ec_point Selene::to_bytes(const Selene::Point &point) const
+crypto::ec_point_384 Selene::to_bytes(const Selene::Point &point) const
 {
-    crypto::ec_point res;
+    crypto::ec_point_384 res;
     ::selene_point_to_bytes(&point, ::to_bytes(res));
     return res;
 }
 //----------------------------------------------------------------------------------------------------------------------
-crypto::ec_point Helios::to_bytes(const Helios::Point &point) const
+crypto::ec_point_384 Helios::to_bytes(const Helios::Point &point) const
 {
-    crypto::ec_point res;
+    crypto::ec_point_384 res;
     ::helios_point_to_bytes(&point, ::to_bytes(res));
     return res;
 }
 //----------------------------------------------------------------------------------------------------------------------
-Selene::Point Selene::from_bytes(const crypto::ec_point &bytes) const
+Selene::Point Selene::from_bytes(const crypto::ec_point_384 &bytes) const
 {
     Selene::Point selene_point;
     int r = ::selene_point_from_bytes(reinterpret_cast<const uint8_t*>(&bytes), &selene_point);
@@ -157,7 +157,7 @@ Selene::Point Selene::from_bytes(const crypto::ec_point &bytes) const
     return selene_point;
 }
 //----------------------------------------------------------------------------------------------------------------------
-Helios::Point Helios::from_bytes(const crypto::ec_point &bytes) const
+Helios::Point Helios::from_bytes(const crypto::ec_point_384 &bytes) const
 {
     Helios::Point helios_point;
     int r = ::helios_point_from_bytes(reinterpret_cast<const uint8_t*>(&bytes), &helios_point);

@@ -336,7 +336,7 @@ namespace rpc
 
   void DaemonHandler::handle(const KeyImagesSpent::Request& req, KeyImagesSpent::Response& res)
   {
-    if (m_restricted && req.key_images.size() > restricted_max_key_images)
+    if (m_restricted && (req.key_images.size() + req.key_images_384.size()) > restricted_max_key_images)
     {
       res.status = Message::STATUS_FAILED;
       res.error_details = "Too many key images queried in restricted mode";
@@ -344,31 +344,42 @@ namespace rpc
     }
 
     res.spent_status.resize(req.key_images.size(), KeyImagesSpent::STATUS::UNSPENT);
+    res.spent_status_384.resize(req.key_images_384.size(), KeyImagesSpent::STATUS::UNSPENT);
 
     std::vector<bool> chain_spent_status;
     std::vector<bool> pool_spent_status;
 
-    m_core.are_key_images_spent(req.key_images, chain_spent_status);
-    m_core.are_key_images_spent_in_pool(req.key_images, pool_spent_status);
+    std::vector<bool> chain_spent_status_384;
+    std::vector<bool> pool_spent_status_384;
 
-    if ((chain_spent_status.size() != req.key_images.size()) || (pool_spent_status.size() != req.key_images.size()))
+    m_core.are_key_images_spent(req.key_images, req.key_images_384, chain_spent_status, chain_spent_status_384);
+    m_core.are_key_images_spent_in_pool(req.key_images, req.key_images_384, pool_spent_status, pool_spent_status_384);
+
+    if ((chain_spent_status.size() != req.key_images.size()) || (pool_spent_status.size() != req.key_images.size()) ||
+      (chain_spent_status_384.size() != req.key_images_384.size()) || (pool_spent_status_384.size() != req.key_images_384.size()))
     {
       res.status = Message::STATUS_FAILED;
       res.error_details = "tx_pool::have_key_images_as_spent() gave vectors of wrong size(s).";
       return;
     }
 
-    for(size_t i=0; i < req.key_images.size(); i++)
+    const auto set_spent_status = [](const auto &kis, const auto &chain_in, const auto &pool_in, auto &res_spent_status)
     {
-      if ( chain_spent_status[i] )
+      for(size_t i=0; i < kis.size(); i++)
       {
-        res.spent_status[i] = KeyImagesSpent::STATUS::SPENT_IN_BLOCKCHAIN;
+        if (chain_in[i])
+        {
+          res_spent_status[i] = KeyImagesSpent::STATUS::SPENT_IN_BLOCKCHAIN;
+        }
+        else if (pool_in[i])
+        {
+          res_spent_status[i] = KeyImagesSpent::STATUS::SPENT_IN_POOL;
+        }
       }
-      else if ( pool_spent_status[i] )
-      {
-        res.spent_status[i] = KeyImagesSpent::STATUS::SPENT_IN_POOL;
-      }
-    }
+    };
+
+    set_spent_status(req.key_images, chain_spent_status, pool_spent_status, res.spent_status);
+    set_spent_status(req.key_images_384, chain_spent_status_384, pool_spent_status_384, res.spent_status_384);
 
     res.status = Message::STATUS_OK;
   }

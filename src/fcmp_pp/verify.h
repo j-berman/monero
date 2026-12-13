@@ -44,7 +44,7 @@ bool verify(const crypto::hash &signable_tx_hash,
     const fcmp_pp::FcmpPpProof &fcmp_pp_proof,
     const std::size_t n_tree_layers,
     const fcmp_pp::TreeRootShared &tree_root,
-    const std::vector<crypto::ec_point> &pseudo_outs,
-    const std::vector<crypto::key_image> &key_images);
+    const std::vector<crypto::ec_point_384> &pseudo_outs,
+    const std::vector<crypto::key_image_384> &key_images);
 //----------------------------------------------------------------------------------------------------------------------
 }//namespace fcmp_pp

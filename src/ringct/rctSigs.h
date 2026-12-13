@@ -138,7 +138,7 @@ namespace rct {
     key get_pre_mlsag_hash(const rctSig &rv, hw::device &hwdev);
 
     // Make sure points are valid points, don't have torsion, and are not equal to identity
-    bool verPointsForTorsion(const std::vector<key> & pts);
+    bool verPointsForTorsion(const std::vector<crypto::ec_point_384> & pts);
 
     // Split into batches and verify each batch in parallel
     bool batchVerifyFcmpPpProofs(std::vector<fcmp_pp::FcmpPpVerifyInput> &&fcmp_pp_verify_inputs);

@@ -46,9 +46,9 @@ namespace fcmp_pp
 // Rust types
 //----------------------------------------------------------------------------------------------------------------------
 using SeleneScalar = ::SeleneScalar;
-static_assert(sizeof(SeleneScalar) == 32, "unexpected size of selene scalar");
+static_assert(sizeof(SeleneScalar) == 48, "unexpected size of selene scalar");
 using HeliosScalar = ::HeliosScalar;
-static_assert(sizeof(HeliosScalar) == 32, "unexpected size of helios scalar");
+static_assert(sizeof(HeliosScalar) == 48, "unexpected size of helios scalar");
 //----------------------------------------------------------------------------------------------------------------------
 struct SeleneT final
 {
@@ -68,7 +68,9 @@ struct HeliosT final
 //----------------------------------------------------------------------------------------------------------------------
 using OutputTuple = ::OutputTuple;
 //----------------------------------------------------------------------------------------------------------------------
-OutputTuple output_tuple_from_bytes(const crypto::ec_point &O, const crypto::ec_point &I, const crypto::ec_point &C);
+OutputTuple output_tuple_from_bytes(const crypto::ec_point_384 &O,
+    const crypto::ec_point_384 &I,
+    const crypto::ec_point_384 &C);
 //----------------------------------------------------------------------------------------------------------------------
 // Define FCMP++ prove/verify C++ type here so it can be used in FFI types
 using FcmpPpProof = std::vector<uint8_t>;
@@ -97,93 +99,46 @@ FcmpPpVerifyInput fcmp_pp_verify_input_new(const crypto::hash &signable_tx_hash,
         const fcmp_pp::FcmpPpProof &fcmp_pp_proof,
         const std::size_t n_tree_layers,
         const fcmp_pp::TreeRootShared &tree_root,
-        const std::vector<crypto::ec_point> &pseudo_outs,
-        const std::vector<crypto::key_image> &key_images);
+        const std::vector<crypto::ec_point_384> &pseudo_outs,
+        const std::vector<crypto::key_image_384> &key_images);
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // C++ types
 //----------------------------------------------------------------------------------------------------------------------
 //   Curve trees types
 //----------------------------------------------------------------------------------------------------------------------
-// Output pubkey and commitment, ready to be converted to a leaf tuple
+// Wrapper for outputs with context to insert the output into the FCMP++ curve tree
 // - From {output_pubkey,commitment} -> {O,C} -> {O,I,C} -> {O.x,O.y,I.x,I.y,C.x,C.y}
-// - Output pairs do NOT necessarily have torsion cleared. We need the output pubkey as it exists in the chain in order
-//   to derive the correct I (when deriving {O.x,O.y,I.x,I.y,C.x,C.y}). Torsion clearing O before deriving I from O
-//   would enable spending a torsioned output once before FCMP++ fork and again with a different key image via FCMP++.
-template<typename T>
-struct OutputPairTemplate
+#pragma pack(push, 1)
+struct FcmpPpOutput final
 {
-    crypto::public_key output_pubkey;
+    crypto::ec_point_384 output_pubkey;
     // Uses the ec_point type to avoid a circular dep to ringct/rctTypes.h, and to differentiate from output_pubkey
-    crypto::ec_point commitment;
-
-    OutputPairTemplate(const crypto::public_key &_output_pubkey, const crypto::ec_point &_commitment):
-        output_pubkey(_output_pubkey),
-        commitment(_commitment)
-    {};
-
-    OutputPairTemplate():
-        output_pubkey{},
-        commitment{}
-    {};
+    crypto::ec_point_384 commitment;
 
     // WARNING: not constant time
-    bool operator==(const OutputPairTemplate &other) const
+    bool operator==(const FcmpPpOutput &other) const
     {
         return output_pubkey == other.output_pubkey
             && commitment == other.commitment;
     }
 };
+#pragma pack(pop)
 
-// May have torsion, use biased key image generator for I
-struct LegacyOutputPair : public OutputPairTemplate<LegacyOutputPair>{};
-// No torsion, use unbiased key image generator for I
-struct CarrotOutputPairV1 : public OutputPairTemplate<CarrotOutputPairV1>{};
+static_assert(sizeof(FcmpPpOutput) == (48+48), "sizeof FcmpPpOutput unexpected");
 
-static_assert(sizeof(LegacyOutputPair)   == (32+32), "sizeof LegacyOutputPair unexpected");
-static_assert(sizeof(CarrotOutputPairV1) == (32+32), "sizeof CarrotOutputPairV1 unexpected");
+static_assert(std::has_unique_object_representations_v<FcmpPpOutput>);
+static_assert(std::is_trivially_copyable_v<FcmpPpOutput>);
 
-static_assert(std::has_unique_object_representations_v<LegacyOutputPair>);
-static_assert(std::has_unique_object_representations_v<CarrotOutputPairV1>);
-
-using OutputPair = std::variant<LegacyOutputPair, CarrotOutputPairV1>;
-
-const crypto::public_key &output_pubkey_cref(const OutputPair &output_pair);
-const crypto::ec_point &commitment_cref(const OutputPair &output_pair);
-
-bool output_checked_for_torsion(const OutputPair &output_pair);
-bool use_biased_hash_to_point(const OutputPair &output_pair);
-
-// Wrapper for outputs with context to insert the output into the FCMP++ curve tree
-struct UnifiedOutput final
-{
-    // Output's unique id in the chain.
-    // When a batch of outputs is added to the tree, the batch
-    // is internally sorted by unique ids, which correspond with
-    // the order the outputs entered the chain. Batch-added outputs
-    // may not be globally ordered because e.g. timelocked
-    // outputs were added to 'late batches'. Batch refers to
-    // outputs that become unlocked/spendable at the same time.
-    uint64_t unified_id{0};
-    OutputPair output_pair;
-
-    bool operator==(const UnifiedOutput &other) const
-    {
-        return unified_id == other.unified_id && output_pair == other.output_pair;
-    }
-};
-
-#define SIZEOF_SERIALIZED_UNIFIED_OUTPUT 73 // 8+1+32+32
-
-using OutsByLastLockedBlock = std::unordered_map<uint64_t, std::vector<UnifiedOutput>>;
+using FcmpPpOutsByLastLockedBlock = std::unordered_map<uint64_t, std::vector<FcmpPpOutput>>;
 
 // Contiguous leaves in the tree, starting at a specified start_idx in the leaf layer
 struct ContiguousLeaves final
 {
     // Starting leaf tuple index in the leaf layer
-    uint64_t                   start_idx{0};
+    uint64_t                  start_idx{0};
     // Contiguous leaves in a tree that start at the start_idx
-    std::vector<UnifiedOutput> tuples;
+    std::vector<FcmpPpOutput> tuples;
 };
 
 /* The "Compressed" prefix means all points contained in the struct are compressed points */
@@ -191,9 +146,9 @@ struct ContiguousLeaves final
 // A layer of contiguous hashes starting from a specific start_idx in the tree
 struct CompressedLayerExtension final
 {
-    uint64_t                      start_idx{0};
-    bool                          update_existing_last_hash;
-    std::vector<crypto::ec_point> hashes;
+    uint64_t                          start_idx{0};
+    bool                              update_existing_last_hash;
+    std::vector<crypto::ec_point_384> hashes;
 };
 
 // A struct useful to extend an existing tree
@@ -219,7 +174,7 @@ std::size_t n_inputs_in_fcmp_pp(const FcmpPpVerifyInput &fcmp_pp_verify_input);
 struct FcmpVerifyHelperData final
 {
     TreeRootShared tree_root;
-    std::vector<crypto::key_image> key_images;
+    std::vector<crypto::key_image_384> key_images;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

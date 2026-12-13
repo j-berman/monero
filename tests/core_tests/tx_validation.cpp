@@ -304,7 +304,7 @@ bool gen_tx_input_is_not_txin_to_key::generate(std::vector<test_event_entry>& ev
   events.push_back(make_tx_with_input(txin_to_script()));
 
   DO_CALLBACK(events, "mark_invalid_tx");
-  events.push_back(make_tx_with_input(txin_to_scripthash()));
+  events.push_back(make_tx_with_input(txin_to_fcmp_pp_v1()));
 
   return true;
 }
@@ -746,7 +746,7 @@ bool gen_tx_output_is_not_txout_to_key::generate(std::vector<test_event_entry>& 
 
   builder.m_tx.vout.push_back(tx_out());
   builder.m_tx.vout.back().amount = 1;
-  builder.m_tx.vout.back().target = txout_to_carrot_v1();
+  builder.m_tx.vout.back().target = txout_to_fcmp_pp_v1();
 
   builder.step4_calc_hash();
   builder.step5_sign(sources);

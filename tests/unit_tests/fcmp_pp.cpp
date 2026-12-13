@@ -70,8 +70,8 @@ TEST(fcmp_pp, verify_from_file)
     std::vector<uint8_t> fcmp_pp_proof;
     uint8_t n_layers;
     fcmp_pp::TreeRootShared tree_root;
-    std::vector<crypto::ec_point> pseudo_outs;
-    std::vector<crypto::key_image> key_images;
+    std::vector<crypto::ec_point_384> pseudo_outs;
+    std::vector<crypto::key_image_384> key_images;
 
     bool r = tests_common::read_fcmp_pp_verify_input_from_file(
         n_inputs,
@@ -138,8 +138,8 @@ TEST(fcmp_pp, verify_invalids)
     std::vector<uint8_t> fcmp_pp_proof;
     uint8_t n_layers;
     fcmp_pp::TreeRootShared tree_root;
-    std::vector<crypto::ec_point> pseudo_outs;
-    std::vector<crypto::key_image> key_images;
+    std::vector<crypto::ec_point_384> pseudo_outs;
+    std::vector<crypto::key_image_384> key_images;
 
     bool r = tests_common::read_fcmp_pp_verify_input_from_file(
         n_inputs,
@@ -456,76 +456,22 @@ TEST(fcmp_pp, proof_size_table)
 //----------------------------------------------------------------------------------------------------------------------
 TEST(fcmp_pp, output_serialization)
 {
-    static const crypto::public_key O{0x01};
-    static const crypto::ec_point C{0x02};
+    static const crypto::ec_point_384 O{0x01};
+    static const crypto::ec_point_384 C{0x02};
 
-    static const std::string O_str = "0100000000000000000000000000000000000000000000000000000000000000";
-    static const std::string C_str = "0200000000000000000000000000000000000000000000000000000000000000";
+    static const std::string O_str = "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    static const std::string C_str = "020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
-    // 1. Check serialized bytes size
-    const fcmp_pp::OutputPair legacy_output_pair = fcmp_pp::LegacyOutputPair{{O, C}};
-    const fcmp_pp::OutputPair carrot_output_pair = fcmp_pp::CarrotOutputPairV1{{O, C}};
-    ASSERT_FALSE(legacy_output_pair == carrot_output_pair);
+    const fcmp_pp::FcmpPpOutput fcmp_pp_output{O, C};
 
-    const cryptonote::blobdata legacy_serialized = cryptonote::t_serializable_object_to_blob(legacy_output_pair);
-    const cryptonote::blobdata carrot_out_v1_ser = cryptonote::t_serializable_object_to_blob(carrot_output_pair);
+    const cryptonote::blobdata ouptut_ser = cryptonote::t_serializable_object_to_blob(fcmp_pp_output);
+    ASSERT_EQ(ouptut_ser.size(), 48+48);
 
-    ASSERT_EQ(legacy_serialized.size(), (1+32+32));
-    ASSERT_EQ(carrot_out_v1_ser.size(), (1+32+32));
+    const std::string output_hex = epee::string_tools::buff_to_hex_nodelimer(ouptut_ser);
+    ASSERT_EQ(output_hex, O_str + C_str);
 
-    // 2. Check serialized byte string
-    const std::string legacy_hex = epee::string_tools::buff_to_hex_nodelimer(legacy_serialized);
-    const std::string carrot_hex = epee::string_tools::buff_to_hex_nodelimer(carrot_out_v1_ser);
-
-    static const std::string LEGACY_TAG = "70";
-    static const std::string CARROT_TAG = "71";
-
-    ASSERT_EQ(legacy_hex, LEGACY_TAG + O_str + C_str);
-    ASSERT_EQ(carrot_hex, CARROT_TAG + O_str + C_str);
-
-    // 3. Check de-serialization
-    const std::vector<std::pair<fcmp_pp::OutputPair, cryptonote::blobdata>> op_vec{
-            {legacy_output_pair, legacy_serialized},
-            {carrot_output_pair, carrot_out_v1_ser}
-        };
-
-    for (const auto &serialized : op_vec)
-    {
-        fcmp_pp::OutputPair output;
-        ASSERT_TRUE(::serialization::parse_binary(serialized.second, output));
-        ASSERT_EQ(output, serialized.first);
-    }
-
-    // 4. Check UnifiedOutput
-    const uint64_t output_id = 8321;
-    const fcmp_pp::UnifiedOutput legacy_unified_output{output_id, legacy_output_pair};
-    const fcmp_pp::UnifiedOutput carrot_unified_output{output_id, carrot_output_pair};
-
-    const cryptonote::blobdata legacy_unified_ser = cryptonote::t_serializable_object_to_blob(legacy_unified_output);
-    const cryptonote::blobdata carrot_unified_ser = cryptonote::t_serializable_object_to_blob(carrot_unified_output);
-
-    ASSERT_EQ(legacy_unified_ser.size(), SIZEOF_SERIALIZED_UNIFIED_OUTPUT);
-    ASSERT_EQ(carrot_unified_ser.size(), SIZEOF_SERIALIZED_UNIFIED_OUTPUT);
-
-    const std::string legacy_unified_hex = epee::string_tools::buff_to_hex_nodelimer(legacy_unified_ser);
-    const std::string carrot_unified_hex = epee::string_tools::buff_to_hex_nodelimer(carrot_unified_ser);
-    const std::string outpt_id_hex = epee::string_tools::buff_to_hex_nodelimer(
-            cryptonote::t_serializable_object_to_blob(output_id)
-        );
-
-    ASSERT_EQ(legacy_unified_hex, outpt_id_hex + LEGACY_TAG + O_str + C_str);
-    ASSERT_EQ(carrot_unified_hex, outpt_id_hex + CARROT_TAG + O_str + C_str);
-
-    const std::vector<std::pair<fcmp_pp::UnifiedOutput, cryptonote::blobdata>> unified_vec{
-            {legacy_unified_output, legacy_unified_ser},
-            {carrot_unified_output, carrot_unified_ser}
-        };
-
-    for (const auto &serialized : unified_vec)
-    {
-        fcmp_pp::UnifiedOutput output;
-        ASSERT_TRUE(::serialization::parse_binary(serialized.second, output));
-        ASSERT_EQ(output, serialized.first);
-    }
+    fcmp_pp::FcmpPpOutput output;
+    ASSERT_TRUE(::serialization::parse_binary(ouptut_ser, output));
+    ASSERT_EQ(output, fcmp_pp_output);
 }
 //----------------------------------------------------------------------------------------------------------------------

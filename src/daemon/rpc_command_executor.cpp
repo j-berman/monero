@@ -1075,13 +1075,22 @@ bool t_rpc_command_executor::print_transaction(crypto::hash transaction_hash,
   return true;
 }
 
-bool t_rpc_command_executor::is_key_image_spent(const crypto::key_image &ki) {
+bool t_rpc_command_executor::is_key_image_spent(const cryptonote::key_image_v &ki) {
   cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::request req;
   cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::response res;
 
   std::string fail_message = "Problem checking key image";
 
-  req.key_images.push_back(epee::string_tools::pod_to_hex(ki));
+  if (ki.type() == typeid(crypto::key_image))
+    req.key_images.push_back(epee::string_tools::pod_to_hex(boost::get<crypto::key_image>(ki)));
+  else if (ki.type() == typeid(crypto::key_image_384))
+    req.key_images_384.push_back(epee::string_tools::pod_to_hex(boost::get<crypto::key_image_384>(ki)));
+  else
+  {
+    tools::fail_msg_writer() << "key image type is unknown to this function" << std::endl;
+    return true;
+  }
+
   if (m_is_rpc)
   {
     if (!m_rpc_client->rpc_request(req, res, "/is_key_image_spent", fail_message.c_str()))
@@ -1098,7 +1107,12 @@ bool t_rpc_command_executor::is_key_image_spent(const crypto::key_image &ki) {
     }
   }
 
-  if (1 == res.spent_status.size())
+  if (1 == res.spent_status_384.size())
+  {
+    // first as hex
+    tools::success_msg_writer() << ki << ": " << (res.spent_status_384.front() ? "spent" : "unspent") << (res.spent_status_384.front() == cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_POOL ? " (in pool)" : "");
+  }
+  else if (1 == res.spent_status.size())
   {
     // first as hex
     tools::success_msg_writer() << ki << ": " << (res.spent_status.front() ? "spent" : "unspent") << (res.spent_status.front() == cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_POOL ? " (in pool)" : "");

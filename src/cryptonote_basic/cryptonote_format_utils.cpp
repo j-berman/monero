@@ -124,6 +124,10 @@ namespace cryptonote
   
   bool expand_transaction_1(transaction &tx, bool base_only)
   {
+    // No expansion should be necessary for fcmp++-384
+    if (rct::is_rct_fcmp(tx.rct_signatures.type))
+      return true;
+
     if (tx.version >= 2 && !tx.is_coinbase())
     {
       rct::rctSig &rv = tx.rct_signatures;
@@ -295,6 +299,21 @@ namespace cryptonote
     return is_v1_tx(blobdata_ref{tx_blob.data(), tx_blob.size()});
   }
   //---------------------------------------------------------------
+  bool has_fcmp_pp_outputs(const transaction& tx)
+  {
+    if (rct::is_rct_fcmp(tx.rct_signatures.type))
+      return true;
+    if (tx.vout.empty())
+      return false;
+    for (const auto &o : tx.vout)
+    {
+      if (o.target.type() == typeid(cryptonote::txout_to_fcmp_pp_v1))
+        return true;
+      return false;
+    }
+    return false;
+  }
+  //---------------------------------------------------------------
   bool get_transaction_unprunable_summary(const blobdata_ref tx_blob, unprunable_summary_t &summary_out)
   {
     const unsigned char *p = reinterpret_cast<const unsigned char*>(tx_blob.data());
@@ -335,6 +354,10 @@ namespace cryptonote
           READ_VARINT(dummy);
         SKIP(32); //k_image
         break;
+      case 0x01: //txin_to_fcmp_pp_v1
+        SKIP(48); //k_image
+        static_assert(sizeof(txin_to_fcmp_pp_v1) == 48, "Unexpected sizeof txin_to_fcmp_pp_v1");
+        break;
       default:
         return false;
       }
@@ -352,11 +375,10 @@ namespace cryptonote
       std::ptrdiff_t output_length = 0;
       switch (output_tag)
       {
-      case 0x01: //txout_to_carrot_v1
-        // TODO: the rest of Carrot
-        static constexpr std::size_t CARROT_OUT_V1_LEN = 32;
-        output_length = CARROT_OUT_V1_LEN;
-        static_assert(sizeof(cryptonote::txout_to_carrot_v1) == CARROT_OUT_V1_LEN, "Unexpected sizeof txout_to_carrot_v1");
+      case 0x01: //txout_to_fcmp_pp_v1
+        static constexpr std::size_t FCMP_PP_OUT_V1_LEN = 49;
+        output_length = FCMP_PP_OUT_V1_LEN;
+        static_assert(sizeof(cryptonote::txout_to_fcmp_pp_v1) == FCMP_PP_OUT_V1_LEN, "Unexpected sizeof txout_to_fcmp_pp_v1");
         break;
       case 0x02: //txout_to_key
         static constexpr std::size_t TXOUT_TO_KEY_LEN = 32;
@@ -392,7 +414,18 @@ namespace cryptonote
         return false;
 
       // skip unprunable RingCT fields
-      if (rct_type != rct::RCTTypeNull)
+
+      if (rct_type == rct::RCTTypeFcmpPlusPlus)
+      {
+        // skip txnFee
+        READ_VARINT(dummy);
+
+        // skip FCMP++ ECDH info and amount commitments
+        const std::ptrdiff_t fcmp_pp_ecdh_tuple_len = sizeof(rct::fcmpPpEcdhTuple);
+        const std::ptrdiff_t output_stuff_len = summary_out.n_outputs * (fcmp_pp_ecdh_tuple_len + sizeof(crypto::ec_point_384));
+        SKIP(output_stuff_len);
+      }
+      else if (rct_type != rct::RCTTypeNull)
       {
         // skip txnFee
         READ_VARINT(dummy);
@@ -1011,14 +1044,29 @@ namespace cryptonote
     return coinbase_in.height;
   }
   //---------------------------------------------------------------
-  bool check_inputs_types_supported(const transaction& tx)
+  bool check_non_coinbase_inputs_types_supported(const transaction& tx, const uint8_t hf_version)
   {
     for(const auto& in: tx.vin)
     {
-      CHECK_AND_ASSERT_MES(in.type() == typeid(txin_to_key), false, "wrong variant type: "
-        << in.type().name() << ", expected " << typeid(txin_to_key).name()
-        << ", in transaction id=" << get_transaction_hash(tx));
+      bool is_input_type_supported = false;
+      if (hf_version < HF_VERSION_FCMP_PLUS_PLUS)
+      {
+        is_input_type_supported = in.type() == typeid(txin_to_key);
+      }
+      else if (hf_version == HF_VERSION_FCMP_PLUS_PLUS)
+      {
+        const bool is_fcmp = tx.rct_signatures.type == rct::RCTTypeFcmpPlusPlus;
+        is_input_type_supported = (!is_fcmp && in.type() == typeid(txin_to_key))
+          || (is_fcmp && in.type() == typeid(txin_to_fcmp_pp_v1));
+      }
+      else // hf_version > HF_VERSION_FCMP_PLUS_PLUS
+      {
+        is_input_type_supported = in.type() == typeid(txin_to_fcmp_pp_v1);
+      }
 
+      CHECK_AND_ASSERT_MES(is_input_type_supported, false, "wrong variant type: "
+        << in.type().name() << ", hf version " << std::to_string(hf_version)
+        << ", in transaction id=" << get_transaction_hash(tx));
     }
     return true;
   }
@@ -1027,6 +1075,12 @@ namespace cryptonote
   {
     for(const tx_out& out: tx.vout)
     {
+      if (out.target.type() == typeid(txout_to_fcmp_pp_v1))
+      {
+        // Check on output validity is done in verPointsForTorsion
+        continue;
+      }
+
       crypto::public_key output_public_key;
       CHECK_AND_ASSERT_MES(get_output_public_key(out, output_public_key), false, "Failed to get output public key (output type: "
         << out.target.type().name() << "), in transaction id=" << get_transaction_hash(tx));
@@ -1052,6 +1106,8 @@ namespace cryptonote
     uint64_t money = 0;
     for(const auto& in: tx.vin)
     {
+      if (in.type() == typeid(txin_to_fcmp_pp_v1)) // No amount
+        continue;
       CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, false);
       if(money > tokey_in.amount + money)
         return false;
@@ -1082,15 +1138,14 @@ namespace cryptonote
   //---------------------------------------------------------------
   bool get_output_public_key(const txout_target_v& target, crypto::public_key& output_public_key)
   {
+    // Warning: this function doesn't work with FCMP++
     // before HF_VERSION_VIEW_TAGS, outputs with public keys are of type txout_to_key
     // after HF_VERSION_VIEW_TAGS, outputs with public keys are of type txout_to_tagged_key
-    // after HF_VERSION_FCMP_PLUS_PLUS, outputs with public keys are of type txout_to_carrot_v1
+    // after HF_VERSION_FCMP_PLUS_PLUS, outputs with public keys are of type txout_to_fcmp_pp_v1
     if (target.type() == typeid(txout_to_key))
       output_public_key = boost::get< txout_to_key >(target).key;
     else if (target.type() == typeid(txout_to_tagged_key))
       output_public_key = boost::get< txout_to_tagged_key >(target).key;
-    else if (target.type() == typeid(txout_to_carrot_v1))
-      output_public_key = boost::get< txout_to_carrot_v1 >(target).key;
     else
     {
       LOG_ERROR("Unexpected output target type found: " << target.type().name());
@@ -1144,6 +1199,28 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
+  bool get_fcmp_pp_commitment(const transaction& tx, const std::size_t o_idx, const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments, crypto::ec_point_384 &c_out)
+  {
+    CHECK_AND_ASSERT_MES(has_fcmp_pp_outputs(tx), false, "Attempted to get FCMP++ commitment on non-FCMP++ tx");
+    CHECK_AND_ASSERT_MES(tx.version == 2, false, "get_fcmp_pp_commitment: unexpected tx version");
+
+    if (commitment_is_in_rct_signatures(tx))
+    {
+      CHECK_AND_ASSERT_MES(tx.rct_signatures.fcmpPpCommitments.size() > o_idx, false,
+        "get_fcmp_pp_commitment: o_idx must be < tx.rct_signatures.fcmpPpCommitments.size()");
+      c_out = tx.rct_signatures.fcmpPpCommitments.at(o_idx);
+      return true;
+    }
+
+    // return the pre-calculated transparent amount commitment
+    CHECK_AND_ASSERT_MES(tx.is_coinbase(), false, "get_fcmp_pp_commitment: expected coinbase if commitment isn't in RCT sigs");
+    CHECK_AND_ASSERT_MES(tx.vout.size() > o_idx, false, "get_fcmp_pp_commitment: o_idx must be < tx.vout.size()");
+    const auto it = transparent_amount_commitments.find(tx.vout.at(o_idx).amount);
+    CHECK_AND_ASSERT_MES(it != transparent_amount_commitments.end(), false, "get_fcmp_pp_commitment: transparent amount commitment missing");
+    c_out = it->second;
+    return true;
+  }
+  //---------------------------------------------------------------
   void set_tx_out(const uint64_t amount, const crypto::public_key& output_public_key, const bool use_view_tags, const crypto::view_tag& view_tag, tx_out& out)
   {
     out.amount = amount;
@@ -1184,23 +1261,26 @@ namespace cryptonote
       is_correct_output_type = o_type == typeid(txout_to_key);
     else if (hf_version == HF_VERSION_VIEW_TAGS)
       is_correct_output_type = (o_type == typeid(txout_to_key) || o_type == typeid(txout_to_tagged_key));
-    else if (hf_version < HF_VERSION_CARROT)
+    else if (hf_version < HF_VERSION_COINBASE_FCMP_PLUS_PLUS)
       is_correct_output_type = o_type == typeid(txout_to_tagged_key);
-    else if (hf_version == HF_VERSION_CARROT)
-      is_correct_output_type = (o_type == typeid(txout_to_tagged_key) && !is_coinbase)
-        || (o_type == typeid(txout_to_carrot_v1));
-    else // (hf_version > HF_VERSION_CARROT)
-      is_correct_output_type = o_type == typeid(txout_to_carrot_v1);
+    else if (hf_version == HF_VERSION_COINBASE_FCMP_PLUS_PLUS)
+      is_correct_output_type = (!is_coinbase && o_type == typeid(txout_to_tagged_key))
+        || (is_coinbase && o_type == typeid(txout_to_fcmp_pp_v1));
+    else if (hf_version == HF_VERSION_FCMP_PLUS_PLUS)
+      is_correct_output_type = (!is_coinbase && o_type == typeid(txout_to_tagged_key))
+        || o_type == typeid(txout_to_fcmp_pp_v1);
+    else // (hf_version > HF_VERSION_FCMP_PLUS_PLUS)
+      is_correct_output_type = o_type == typeid(txout_to_fcmp_pp_v1);
 
     CHECK_AND_ASSERT_MES(is_correct_output_type, false,
       "wrong " << (is_coinbase ? "" : "non-") << "coinbase transaction output type '" << o_type.name()
       << "' for fork v" << static_cast<int>(hf_version) << " in transaction id=" << get_transaction_hash(tx));
 
-    // during v17, require non-coinbase carrot txs use FCMP++ and legacy use BP+
-    if (hf_version == HF_VERSION_CARROT && !is_coinbase)
+    // during v17, require non-coinbase FCMP++ txs use FCMP++ and legacy use BP+
+    if (hf_version == HF_VERSION_FCMP_PLUS_PLUS && !is_coinbase)
     {
       CHECK_AND_ASSERT_MES(
-        (o_type == typeid(txout_to_carrot_v1) && tx.rct_signatures.type == rct::RCTTypeFcmpPlusPlus) ||
+        (o_type == typeid(txout_to_fcmp_pp_v1) && tx.rct_signatures.type == rct::RCTTypeFcmpPlusPlus) ||
         (o_type == typeid(txout_to_tagged_key) && tx.rct_signatures.type == rct::RCTTypeBulletproofPlus),
         false, "mismatched output type to tx proof type in transaction id=" << get_transaction_hash(tx));
     }
@@ -1922,219 +2002,84 @@ namespace cryptonote
     return block_included_in_chain + (CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE - 1);
   }
   //---------------------------------------------------------------
+  uint64_t get_coinbase_last_locked_block_index(const uint64_t block_included_in_chain)
+  {
+    static_assert(CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW > 0, "unexpected coinbase spendable age");
+    return block_included_in_chain + (CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW - 1);
+  }
+  //---------------------------------------------------------------
+  uint64_t reverse_coinbase_last_locked_block_index(const uint64_t last_locked_block_index)
+  {
+    CHECK_AND_ASSERT_THROW_MES(last_locked_block_index + 1 >= CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW,
+      "coinbase last locked block index is too low");
+    return last_locked_block_index - (CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW - 1);
+  }
+  //---------------------------------------------------------------
   uint64_t get_last_locked_block_index_for_tree(const bool is_coinbase,
     const uint64_t unlock_time,
-    const uint64_t block_included_in_chain,
-    bool &is_custom_timelocked_out)
+    const uint64_t block_included_in_chain)
   {
-    uint64_t last_locked_block_index = 0;
-    is_custom_timelocked_out = false;
-
-    const uint64_t default_block_index = get_default_last_locked_block_index(block_included_in_chain);
-
-    /* Custom unlock times were deprecated as of June 1, 2026. Any non-coinbase unlock_time created after is ignored.
-       See: https://www.getmonero.org/2026/05/10/deprecating-unlock-time.html
-
-       Mainnet block 05b31aa5b25ece01c3474d9a6be627c844519b2c237f252d748318bc85c1a89f is the first block with UTC
-       timestamp of June 1, 2026, and is block index 3686382. So we set that as the deprecation block.
-
-       We use a mainnet block index here for all networks even though this block does not correspond to June 1, 2026
-       on other networks because it's simpler to manage (this function doesn't need to be network-aware) and won't
-       have a material consequence on other networks.
-
-       Note: coinbase txs are always expected to have unlock time set to
-       `block_included_in_chain + CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW` as of this writing.
-    */
-    const uint64_t UNLOCK_TIME_DEPRECATION_BLOCK = 3686382;
-    if (!is_coinbase && block_included_in_chain >= UNLOCK_TIME_DEPRECATION_BLOCK)
+    // Expected to only be called for FCMP++ txs
+    if (is_coinbase)
     {
-      return default_block_index;
+      CHECK_AND_ASSERT_THROW_MES(unlock_time == (get_coinbase_last_locked_block_index(block_included_in_chain)+1),
+        "coinbase unlock_time expected equal to height+CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW");
+      return get_coinbase_last_locked_block_index(block_included_in_chain);
     }
+    CHECK_AND_ASSERT_THROW_MES(unlock_time == 0 || unlock_time == FCMP_RELATIVE_LOCK,
+      "tx for tree has unexpected unlock time");
+    return get_default_last_locked_block_index(block_included_in_chain);
+  }
+  //---------------------------------------------------------------
+  bool fcmp_pp_outputs(const cryptonote::transaction &miner_tx,
+    const std::vector<std::pair<transaction, blobdata>> &txs,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs)
+  {
+    new_coinbase_outs.clear();
+    new_default_outs.clear();
 
-    if (unlock_time == 0)
+    CHECK_AND_ASSERT_MES(miner_tx.is_coinbase(), false, "fcmp_pp_outputs: expected coinbase");
+    CHECK_AND_ASSERT_MES(has_fcmp_pp_outputs(miner_tx), false, "fcmp_pp_outputs: expected FCMP++ tx");
+
+    const auto setter = [&transparent_amount_commitments](const auto &tx, auto &outs)
+      -> bool
     {
-      last_locked_block_index = default_block_index;
-    }
-    else if (unlock_time == FCMP_RELATIVE_LOCK)
-    {
-      // The relative lock was introduced with HF_VERSION_RELATIVE_LOCK, and it just governs what FCMP++ reference_block
-      // can be used in the transaction. Any output constructed in a tx with unlock_time set == FCMP_RELATIVE_LOCK
-      // should have the default last locked block.
-      last_locked_block_index = default_block_index;
-    }
-    else if (unlock_time < CRYPTONOTE_MAX_BLOCK_NUMBER)
-    {
-      // The unlock_time in this case is the first block index where the output is spendable.
-      // Last locked is just prior to that block, so we subtract 1.
-      last_locked_block_index = unlock_time > 0 ? (unlock_time - 1) : 0;
-    }
-    else
-    {
-      /* Here we interpret the unlock_time as time. There are a few things to consider in explaining how we
-          implement this here.
-
-        1) We use the hf16 block 84785e719b9bcbb763b103bb04b46565cea1c82a4995d984ae30817b8c6ac922 timestamp as an anchor
-           point to determine the expected last locked block index. We use the timestamp that was actually
-           recorded in the mainnet chain for this so that it is more accurate. There is a 'minimum timestamp' of
-           1656629118 recorded in `mainnet_hard_forks` which we don't need here.
-
-        2) As of this writing (chain height 3783990), there are no expected unlock times that are materially affected
-           by this function's logic. Either some outputs are going to unlock way in the future (because of some
-           apparent mistake by users or intended burns), or they have already unlocked before this function's logic
-           is expected to be used to unlock outputs. Thus, we don't need to take into account when the block interval
-           was 60s (instead of the current 120s).
-
-        3) We use the mainnet timestamp for all networks even though it won't be accurate for other networks
-           (testnet, stagenet, etc). We do this because it's simpler to manage (this function doesn't need to be
-            network-aware) and doesn't have a material consequence on the other networks.
-      */
-      const uint64_t HF_V16_HEIGHT = 2689608;
-      const uint64_t HF_V16_TIMESTAMP = 1660505834;
-
-      // Use the last hard fork's time and block combo to convert the time-based timelock into a last locked block
-      if (HF_V16_TIMESTAMP > unlock_time)
+      for (std::size_t i = 0; i < tx.vout.size(); ++i)
       {
-        const uint64_t seconds_since_unlock = HF_V16_TIMESTAMP - unlock_time;
-        const uint64_t blocks_since_unlock = seconds_since_unlock / DIFFICULTY_TARGET_V2;
+        const auto &out = tx.vout[i];
 
-        last_locked_block_index = HF_V16_HEIGHT > blocks_since_unlock
-          ? (HF_V16_HEIGHT - blocks_since_unlock)
-          : default_block_index;
+        crypto::ec_point_384 commitment;
+        CHECK_AND_ASSERT_MES(cryptonote::get_fcmp_pp_commitment(tx, i, transparent_amount_commitments, commitment),
+            false, "fcmp_pp_coinbase_outputs: failed to get tx commitment");
+
+        fcmp_pp::FcmpPpOutput fcmp_pp_output{
+                .output_pubkey = output_pubkey_384_cref(out.target),
+                .commitment    = commitment
+            };
+
+        outs.emplace_back(std::move(fcmp_pp_output));
       }
-      else
-      {
-        const uint64_t seconds_until_unlock = unlock_time - HF_V16_TIMESTAMP;
-        const uint64_t blocks_until_unlock = seconds_until_unlock / DIFFICULTY_TARGET_V2;
-        last_locked_block_index = HF_V16_HEIGHT + blocks_until_unlock;
-      }
-
-      /* Note: since this function was introduced for the hf that included fcmps, it's possible for an output to be
-          spent before it reaches the last_locked_block_index going by the old rules; this is ok. It can't be spent again b/c
-          it'll have a duplicate key image. It's also possible for an output to unlock by old rules, and then re-lock
-          again at the fork. This is also ok, we just need to be sure that the new hf rules use this last_locked_block_index
-          starting at the fork for fcmps.
-      */
-
-      MDEBUG("unlock time: " << unlock_time << " , last_locked_block_index: " << last_locked_block_index);
-    }
-
-    is_custom_timelocked_out = !is_coinbase && last_locked_block_index > default_block_index;
-
-    // Can't unlock earlier than the default last locked block
-    return std::max(last_locked_block_index, default_block_index);
-  }
-  //---------------------------------------------------------------
-  // Groups outputs by last locked block idx
-  static uint64_t set_tx_outs_by_last_locked_block(const cryptonote::transaction &tx,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    const uint64_t &first_unified_id,
-    const uint64_t block_idx,
-    fcmp_pp::OutsByLastLockedBlock &outs_by_last_locked_block_inout,
-    std::unordered_map<uint64_t/*unified_id*/, uint64_t/*last locked block_id*/> &timelocked_outputs_inout)
-  {
-    bool has_custom_timelock = false;
-    const uint64_t last_locked_block = cryptonote::get_last_locked_block_index_for_tree(tx.is_coinbase(),
-      tx.unlock_time,
-      block_idx,
-      has_custom_timelock);
-
-    for (std::size_t i = 0; i < tx.vout.size(); ++i)
-    {
-      const uint64_t unified_id = first_unified_id + i;
-      const auto &out = tx.vout[i];
-
-      rct::key commitment;
-      CHECK_AND_ASSERT_THROW_MES(cryptonote::get_commitment(tx, i, transparent_amount_commitments, commitment),
-          "failed to get tx commitment");
-
-      const fcmp_pp::UnifiedOutput unified_output{
-              .unified_id  = unified_id,
-              .output_pair = cryptonote::to_output_pair(out.target, commitment)
-          };
-
-      if (has_custom_timelock)
-      {
-          timelocked_outputs_inout[unified_id] = last_locked_block;
-      }
-
-      outs_by_last_locked_block_inout[last_locked_block].emplace_back(unified_output);
-    }
-
-    return tx.vout.size();
-  }
-  //---------------------------------------------------------------
-  static OutsByLastLockedBlockMeta get_outs_by_last_locked_block(
-    const std::vector<std::reference_wrapper<const cryptonote::transaction>> &txs,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    const uint64_t first_unified_id,
-    const uint64_t block_idx)
-  {
-    OutsByLastLockedBlockMeta outs;
-    outs.next_unified_id = first_unified_id;
-
-    for (const auto &tx : txs)
-    {
-      outs.next_unified_id += set_tx_outs_by_last_locked_block(
-        tx.get(),
-        transparent_amount_commitments,
-        outs.next_unified_id,
-        block_idx,
-        outs.outs_by_last_locked_block,
-        outs.timelocked_outputs);
-    }
-
-    return outs;
-  }
-  //---------------------------------------------------------------
-  OutsByLastLockedBlockMeta get_outs_by_last_locked_block(
-    const cryptonote::transaction &miner_tx,
-    const std::vector<cryptonote::transaction> &txs,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    const uint64_t first_unified_id,
-    const uint64_t block_idx)
-  {
-    std::vector<std::reference_wrapper<const transaction>> tx_refs;
-    tx_refs.reserve(1 + txs.size());
-    tx_refs.push_back(std::cref(miner_tx));
-    for (const auto &tx : txs)
-      tx_refs.push_back(std::cref(tx));
-    return get_outs_by_last_locked_block(tx_refs, transparent_amount_commitments, first_unified_id, block_idx);
-  }
-
-  OutsByLastLockedBlockMeta get_outs_by_last_locked_block(
-    const cryptonote::transaction &miner_tx,
-    const std::vector<std::pair<transaction, blobdata>> &tx_pairs,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    const uint64_t first_unified_id,
-    const uint64_t block_idx)
-  {
-    std::vector<std::reference_wrapper<const transaction>> tx_refs;
-    tx_refs.reserve(1 + tx_pairs.size());
-    tx_refs.push_back(std::cref(miner_tx));
-    for (const auto &tx : tx_pairs)
-      tx_refs.push_back(std::cref(tx.first));
-    return get_outs_by_last_locked_block(tx_refs, transparent_amount_commitments, first_unified_id, block_idx);
-  }
-  //---------------------------------------------------------------
-  fcmp_pp::OutputPair to_output_pair(const cryptonote::txout_target_v &tx_out, const rct::key &commitment)
-  {
-    struct tx_out_visitor
-    {
-        const crypto::public_key &O;
-        const crypto::ec_point &C;
-
-        fcmp_pp::OutputPair operator()(const cryptonote::txout_to_carrot_v1&) const
-        { return fcmp_pp::CarrotOutputPairV1{{O, C}}; }
-        fcmp_pp::OutputPair operator()(const cryptonote::txout_to_tagged_key&) const
-        { return fcmp_pp::LegacyOutputPair{{O, C}}; }
-        fcmp_pp::OutputPair operator()(const cryptonote::txout_to_key&) const
-        { return fcmp_pp::LegacyOutputPair{{O, C}}; }
-        fcmp_pp::OutputPair operator()(const cryptonote::txout_to_script&) const
-        { throw std::logic_error("cannot convert txout to script into an output pair"); }
+      return true;
     };
 
-    const crypto::public_key &O = cryptonote::output_pubkey_cref(tx_out);
-    const crypto::ec_point &C = rct::rct2pt(commitment);
-    return boost::apply_visitor(tx_out_visitor{O, C}, tx_out);
+    // Coinbase
+    new_coinbase_outs.reserve(miner_tx.vout.size());
+    bool r = setter(miner_tx, new_coinbase_outs);
+    CHECK_AND_ASSERT_MES(r, false, "fcmp_pp_outputs: failed to set coinbase outs");
+
+    // Default txs
+    new_default_outs.reserve(txs.size() * 2);
+    for (const auto &tx_pair : txs)
+    {
+      const auto &tx = tx_pair.first;
+      if (!has_fcmp_pp_outputs(tx))
+        continue;
+      r = setter(tx, new_default_outs);
+      CHECK_AND_ASSERT_MES(r, false, "fcmp_pp_outputs: failed to set default outs");
+    }
+
+    return true;
   }
 }

@@ -283,6 +283,14 @@ namespace cryptonote
      */
     std::vector<bool> have_tx_keyimges_as_spent(const epee::span<const crypto::key_image> key_imgs) const;
 
+    /** @brief check if key 384-bit images are already spent on the blockchain
+     *
+     * @param key_imgs the key images to search for
+     *
+     * @return true at element `i` iff `key_imgs[i]` is already spent in the blockchain, else false
+     */
+    std::vector<bool> have_tx_keyimges_as_spent(const epee::span<const crypto::key_image_384> key_imgs) const;
+
     /**
      * @brief check if a key image is already spent on the blockchain
      *
@@ -296,6 +304,20 @@ namespace cryptonote
      * @return true if the key image is already spent in the blockchain, else false
      */
     bool have_tx_keyimg_as_spent(const crypto::key_image &key_im) const;
+
+    /**
+     * @brief check if a 384-bit key image is already spent on the blockchain
+     *
+     * Whenever a transaction output is used as an input for another transaction
+     * (a true input, not just one of a mixing set), a key image is generated
+     * and stored in the transaction in order to prevent double spending.  If
+     * this key image is seen again, the transaction using it is rejected.
+     *
+     * @param key_im the key image to search for
+     *
+     * @return true if the key image is already spent in the blockchain, else false
+     */
+    bool have_tx_keyimg_as_spent(const crypto::key_image_384 &key_im) const;
 
     /**
      * @brief get the current height of the blockchain
@@ -733,7 +755,7 @@ namespace cryptonote
      *
      * @return false if any outputs do not conform, otherwise true
      */
-    static bool check_tx_outputs(const transaction& tx,
+    static bool check_non_coinbase_tx_outputs(const transaction& tx,
       tx_verification_context &tvc,
       std::uint8_t hf_version);
 
@@ -996,15 +1018,6 @@ namespace cryptonote
      * @return a set of amount/instances
      */
     std::map<uint64_t, std::tuple<uint64_t, uint64_t, uint64_t>> get_output_histogram(const std::vector<uint64_t> &amounts, bool unlocked, uint64_t recent_cutoff, uint64_t min_count = 0) const;
-
-    /**
-     * @brief perform a check on all key images in the blockchain
-     *
-     * @param std::function the check to perform, pass/fail
-     *
-     * @return false if any key image fails the check, otherwise true
-     */
-    bool for_all_key_images(std::function<bool(const crypto::key_image&)>) const;
 
     /**
      * @brief perform a check on all blocks in the blockchain in the given range
@@ -1488,7 +1501,7 @@ namespace cryptonote
      *
      * @return false if anything is found wrong with the miner transaction, otherwise true
      */
-    bool validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments);
+    bool validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments);
 
     /**
      * @brief reverts the blockchain to its previous state following a failed switch
@@ -1624,16 +1637,6 @@ namespace cryptonote
      * @return true
      */
     bool update_next_cumulative_weight_limit(uint64_t *long_term_effective_median_block_weight = NULL);
-
-    /**
-     * @brief make sure a transaction isn't attempting a double-spend
-     *
-     * @param tx the transaction to check
-     * @param keys_this_block a cumulative list of spent keys for the current block
-     *
-     * @return false if a double spend was detected, otherwise true
-     */
-    bool check_for_double_spend(const transaction& tx, key_images_container& keys_this_block) const;
 
     /**
      * @brief loads block hashes from compiled-in data set

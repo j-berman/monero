@@ -84,8 +84,6 @@ struct GrowLayerInstructions final
 template<typename C>
 typename C::Point get_new_parent(const std::unique_ptr<C> &curve, const typename C::Chunk &new_children);
 //----------------------------------------------------------------------------------------------------------------------
-OutputTuple output_to_tuple(const OutputPair &output_pair);
-//----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // This class is useful to help update the curve trees merkle tree without needing to keep the entire tree in memory
 // - It requires instantiation with the C1 and C2 curve classes and widths, hardening the tree structure
@@ -150,9 +148,6 @@ public:
 
 //member functions
 public:
-    // Convert an output pair into leaf tuple, from {output pubkey,commitment} -> {O,C} -> {O.x,O.y,I.x,I.y,C.x,C.y}
-    LeafTuple leaf_tuple(const OutputPair &output_pair) const;
-
     // Flatten leaves
     // From: [{O.x,O.y,I.x,I.y,C.x,C.y},{O.x,O.y,I.x,I.y,C.x,C.y},...]
     // To: [O.x,O.y,I.x,I.y,C.x,C.y,O.x,O.y,I.x,I.y,C.x,C.y...]
@@ -162,7 +157,7 @@ public:
     // outputs to add to the tree, and return a tree extension struct that can be used to extend a tree
     TreeExtension get_tree_extension(const uint64_t old_n_leaf_tuples,
         const LastHashes &existing_last_hashes,
-        std::vector<std::vector<UnifiedOutput>> &&new_outputs) const;
+        std::vector<std::vector<FcmpPpOutput>> &&new_outputs) const;
 
     // Calculate the number of elems in each layer of the tree based on the number of leaf tuples.
     // Doesn't include the leaf layer.
@@ -173,19 +168,18 @@ public:
     std::size_t n_layers(const uint64_t n_leaf_tuples) const;
 
     // Decompress the compressed points from the provided tree edge
-    LastHashes tree_edge_to_last_hashes(const std::vector<crypto::ec_point> &tree_edge) const;
+    LastHashes tree_edge_to_last_hashes(const std::vector<crypto::ec_point_384> &tree_edge) const;
 
     // Compress all the points in the tree extension
     CompressedTreeExtension compress_tree_extension(TreeExtension &&tree_extension) const;
 
     // Get the decompressed tree root from compressed encoding
-    TreeRootShared get_tree_root_from_bytes(const std::size_t n_layers, const crypto::ec_point &tree_root) const;
+    TreeRootShared get_tree_root_from_bytes(const std::size_t n_layers, const crypto::ec_point_384 &tree_root) const;
 
 private:
     // Multithreaded helper function to convert valid outputs to leaf tuples ready for insertion to the tree & db
-    void outputs_to_leaves(std::vector<UnifiedOutput> &&new_outputs,
-        std::vector<typename C1::Scalar> &flattened_leaves_out,
-        std::vector<UnifiedOutput> &valid_outputs_out) const;
+    void outputs_to_leaves(const std::vector<FcmpPpOutput> &new_outputs,
+        std::vector<typename C1::Scalar> &flattened_leaves_out) const;
 
     // Helper function used to set the next layer extension used to grow the next layer in the tree
     // - for example, if we just grew the parent layer after the leaf layer, the "next layer" would be the grandparent
@@ -200,13 +194,8 @@ private:
 
 //private state
 private:
-    mutable uint64_t m_set_valid_leaves_ms{0};
-    mutable uint64_t m_get_selene_scalars_ms{0};
-    mutable uint64_t m_batch_invert_ms{0};
-    mutable uint64_t m_collect_derivatives_ms{0};
     mutable uint64_t m_convert_valid_leaves_ms{0};
 
-    mutable uint64_t m_sorting_outputs_ms{0};
     mutable uint64_t m_hash_leaves_ms{0};
     mutable uint64_t m_hash_layers_ms{0};
 

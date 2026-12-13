@@ -77,25 +77,25 @@ TEST(tx_verification_utils, make_input_verification_id_ring)
 
 TEST(tx_verification_utils, make_input_verification_id_fcmp)
 {
-    crypto::ec_point root1, root2, root3;
-    epee::from_hex::to_buffer(epee::as_mut_byte_span(root1), "e50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f0228");
-    epee::from_hex::to_buffer(epee::as_mut_byte_span(root2), "e50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f0227");
-    epee::from_hex::to_buffer(epee::as_mut_byte_span(root3), "d50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f0228");
+    crypto::ec_point_384 root1, root2, root3;
+    epee::from_hex::to_buffer(epee::as_mut_byte_span(root1), "e50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f022800000000000000000000000000000000");
+    epee::from_hex::to_buffer(epee::as_mut_byte_span(root2), "e50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f022700000000000000000000000000000000");
+    epee::from_hex::to_buffer(epee::as_mut_byte_span(root3), "d50f476129d40af31e0938743f7f2d60e867aab31294f7acaf6e38f0976f022800000000000000000000000000000000");
 
     const crypto::hash &tx1 = (crypto::hash&)root1;
     const crypto::hash &tx2 = (crypto::hash&)root2;
     const crypto::hash &tx3 = (crypto::hash&)root3;
 
-    const crypto::hash hash1 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{});
-    const crypto::hash hash2 = cryptonote::make_input_verification_id(tx2, std::pair<crypto::ec_point, uint8_t>{});
-    const crypto::hash hash3 = cryptonote::make_input_verification_id(tx3, std::pair<crypto::ec_point, uint8_t>{});
+    const crypto::hash hash1 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{});
+    const crypto::hash hash2 = cryptonote::make_input_verification_id(tx2, std::pair<crypto::ec_point_384, uint8_t>{});
+    const crypto::hash hash3 = cryptonote::make_input_verification_id(tx3, std::pair<crypto::ec_point_384, uint8_t>{});
     ASSERT_NE(hash1, hash2);
     ASSERT_NE(hash1, hash3);
     ASSERT_NE(hash2, hash3);
 
-    const crypto::hash hash4 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 1});
-    const crypto::hash hash5 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 2});
-    const crypto::hash hash6 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 3});
+    const crypto::hash hash4 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 1});
+    const crypto::hash hash5 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 2});
+    const crypto::hash hash6 = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 3});
     ASSERT_NE(hash4, hash5);
     ASSERT_NE(hash4, hash6);
     ASSERT_NE(hash5, hash6);
@@ -107,12 +107,12 @@ TEST(tx_verification_utils, make_input_verification_id_fcmp)
     ASSERT_NE(hash7, hash9);
     ASSERT_NE(hash8, hash9);
 
-    const crypto::hash hash1_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{});
-    const crypto::hash hash2_eq = cryptonote::make_input_verification_id(tx2, std::pair<crypto::ec_point, uint8_t>{});
-    const crypto::hash hash3_eq = cryptonote::make_input_verification_id(tx3, std::pair<crypto::ec_point, uint8_t>{});
-    const crypto::hash hash4_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 1});
-    const crypto::hash hash5_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 2});
-    const crypto::hash hash6_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point, uint8_t>{root1, 3});
+    const crypto::hash hash1_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{});
+    const crypto::hash hash2_eq = cryptonote::make_input_verification_id(tx2, std::pair<crypto::ec_point_384, uint8_t>{});
+    const crypto::hash hash3_eq = cryptonote::make_input_verification_id(tx3, std::pair<crypto::ec_point_384, uint8_t>{});
+    const crypto::hash hash4_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 1});
+    const crypto::hash hash5_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 2});
+    const crypto::hash hash6_eq = cryptonote::make_input_verification_id(tx1, std::pair<crypto::ec_point_384, uint8_t>{root1, 3});
     const crypto::hash hash7_eq = cryptonote::make_input_verification_id(tx1, {root1, 1});
     const crypto::hash hash8_eq = cryptonote::make_input_verification_id(tx1, {root2, 1});
     const crypto::hash hash9_eq = cryptonote::make_input_verification_id(tx1, {root3, 1});

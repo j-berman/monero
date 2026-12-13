@@ -72,21 +72,14 @@ namespace cryptonote
     END_SERIALIZE()
   };
 
-  struct txout_to_carrot_v1
+  struct txout_to_fcmp_pp_v1
   {
-    crypto::public_key key;                                  // K_o
-    // TODO: the rest of Carrot
-    // carrot::view_tag_t view_tag;                             // vt
-    // carrot::encrypted_janus_anchor_t encrypted_janus_anchor; // anchor_enc
-
-    // // Encrypted amount a_enc and amount commitment C_a are stored in rct::rctSigBase
-    // // This allows for reuse of this output type between coinbase and non-coinbase txs
+    crypto::ec_point_384 key;
+    crypto::view_tag view_tag;
 
     BEGIN_SERIALIZE_OBJECT()
       FIELD(key)
-      // TODO: the rest of Carrot
-      // FIELD(view_tag)
-      // FIELD(encrypted_janus_anchor)
+      FIELD(view_tag)
     END_SERIALIZE()
   };
 
@@ -136,18 +129,12 @@ namespace cryptonote
     END_SERIALIZE()
   };
 
-  struct txin_to_scripthash
+  struct txin_to_fcmp_pp_v1
   {
-    crypto::hash prev;
-    size_t prevout;
-    txout_to_script script;
-    std::vector<uint8_t> sigset;
+    crypto::key_image_384 k_image;
 
     BEGIN_SERIALIZE_OBJECT()
-      FIELD(prev)
-      VARINT_FIELD(prevout)
-      FIELD(script)
-      FIELD(sigset)
+      FIELD(k_image)
     END_SERIALIZE()
   };
 
@@ -165,9 +152,11 @@ namespace cryptonote
   };
 
 
-  typedef boost::variant<txin_gen, txin_to_script, txin_to_scripthash, txin_to_key> txin_v;
+  typedef boost::variant<txin_gen, txin_to_script, txin_to_fcmp_pp_v1, txin_to_key> txin_v;
 
-  typedef boost::variant<txout_to_script, txout_to_carrot_v1, txout_to_key, txout_to_tagged_key> txout_target_v;
+  typedef boost::variant<txout_to_script, txout_to_fcmp_pp_v1, txout_to_key, txout_to_tagged_key> txout_target_v;
+
+  typedef boost::variant<crypto::key_image, crypto::key_image_384> key_image_v;
 
   struct tx_out
   {
@@ -182,18 +171,50 @@ namespace cryptonote
 
   };
 
-  inline const crypto::public_key &output_pubkey_cref(const txout_target_v &tx_out)
+  inline const crypto::key_image_384 &key_image_384_cref(const txin_v &tx_in)
+  {
+    struct tx_in_visitor
+    {
+      const crypto::key_image_384 &operator()(const cryptonote::txin_to_fcmp_pp_v1 &in) const
+      { return in.k_image; }
+      const crypto::key_image_384 &operator()(const cryptonote::txin_gen&) const
+      { throw std::runtime_error("Unexpected usage of txin_gen"); }
+      const crypto::key_image_384 &operator()(const cryptonote::txin_to_script&) const
+      { throw std::runtime_error("Unexpected usage of txin_to_script"); }
+      const crypto::key_image_384 &operator()(const cryptonote::txin_to_key&) const
+      { throw std::runtime_error("Unexpected usage of txin_to_key"); }
+    };
+    return boost::apply_visitor(tx_in_visitor{}, tx_in);
+  }
+
+  inline const crypto::key_image &key_image_legacy_cref(const txin_v &tx_in)
+  {
+    struct tx_in_visitor
+    {
+      const crypto::key_image &operator()(const cryptonote::txin_to_fcmp_pp_v1&) const
+      { throw std::runtime_error("Unexpected usage of txin_to_fcmp_pp_v1"); }
+      const crypto::key_image &operator()(const cryptonote::txin_gen& in) const
+      { throw std::runtime_error("Unexpected usage of txin_gen"); }
+      const crypto::key_image &operator()(const cryptonote::txin_to_script&) const
+      { throw std::runtime_error("Unexpected usage of txin_to_script"); }
+      const crypto::key_image &operator()(const cryptonote::txin_to_key &in) const
+      { return in.k_image; }
+    };
+    return boost::apply_visitor(tx_in_visitor{}, tx_in);
+  }
+
+  inline const crypto::ec_point_384 &output_pubkey_384_cref(const txout_target_v &tx_out)
   {
     struct tx_out_visitor
     {
-      const crypto::public_key &operator()(const cryptonote::txout_to_script&) const
-      { throw std::runtime_error("Unexpected usage of txout to script"); }
-      const crypto::public_key &operator()(const cryptonote::txout_to_carrot_v1 &out) const
+      const crypto::ec_point_384 &operator()(const cryptonote::txout_to_fcmp_pp_v1 &out) const
       { return out.key; }
-      const crypto::public_key &operator()(const cryptonote::txout_to_tagged_key &out) const
-      { return out.key; }
-      const crypto::public_key &operator()(const cryptonote::txout_to_key &out) const
-      { return out.key; }
+      const crypto::ec_point_384 &operator()(const cryptonote::txout_to_script&) const
+      { throw std::runtime_error("Unexpected usage of txout_to_script"); }
+      const crypto::ec_point_384 &operator()(const cryptonote::txout_to_tagged_key&) const
+      { throw std::runtime_error("Unexpected usage of txout_to_tagged_key"); }
+      const crypto::ec_point_384 &operator()(const cryptonote::txout_to_key&) const
+      { throw std::runtime_error("Unexpected usage of txout_to_key"); }
     };
     return boost::apply_visitor(tx_out_visitor{}, tx_out);
   }
@@ -254,7 +275,7 @@ namespace cryptonote
     // Do some validation on vin before doing allocations and reading the archive:
     // 1. Can't exceed MAX_VIN_COUNT.
     // 2. If coinbase, only 1 txin_gen.
-    // 3. If not coinbase: type txin_to_key (see check_inputs_types_supported).
+    // 3. If not coinbase: type txin_to_fcmp_pp_v1 OR txin_to_key (see check_non_coinbase_inputs_types_supported).
     // 4. If not coinbase: key offsets don't exceed max allowed for whole tx.
     // Note: can't enforce non-empty because wallets may store empty vin.
     template<template <bool> class Archive>
@@ -293,7 +314,9 @@ namespace cryptonote
         if (coinbase)
           break;
 
-        // 3. If not coinbase: type txin_to_key (see check_inputs_types_supported).
+        // 3. If not coinbase: type txin_to_fcmp_pp_v1 OR txin_to_key (see check_non_coinbase_inputs_types_supported).
+        if (in.type() == typeid(txin_to_fcmp_pp_v1))
+          continue;
         if (in.type() != typeid(txin_to_key))
           return false;
 
@@ -595,7 +618,7 @@ namespace cryptonote
     {
       size_t operator()(const txin_gen& txin) const{return 0;}
       size_t operator()(const txin_to_script& txin) const{return 0;}
-      size_t operator()(const txin_to_scripthash& txin) const{return 0;}
+      size_t operator()(const txin_to_fcmp_pp_v1& txin) const{return 0;}
       size_t operator()(const txin_to_key& txin) const {return txin.key_offsets.size();}
     };
 
@@ -765,10 +788,10 @@ BLOB_SERIALIZER(cryptonote::txout_to_key);
 
 VARIANT_TAG(binary_archive, cryptonote::txin_gen, 0xff);
 VARIANT_TAG(binary_archive, cryptonote::txin_to_script, 0x0);
-VARIANT_TAG(binary_archive, cryptonote::txin_to_scripthash, 0x1);
+VARIANT_TAG(binary_archive, cryptonote::txin_to_fcmp_pp_v1, 0x1);
 VARIANT_TAG(binary_archive, cryptonote::txin_to_key, 0x2);
 VARIANT_TAG(binary_archive, cryptonote::txout_to_script, 0x0);
-VARIANT_TAG(binary_archive, cryptonote::txout_to_carrot_v1, 0x1);
+VARIANT_TAG(binary_archive, cryptonote::txout_to_fcmp_pp_v1, 0x1);
 VARIANT_TAG(binary_archive, cryptonote::txout_to_key, 0x2);
 VARIANT_TAG(binary_archive, cryptonote::txout_to_tagged_key, 0x3);
 VARIANT_TAG(binary_archive, cryptonote::transaction, 0xcc);
@@ -776,10 +799,10 @@ VARIANT_TAG(binary_archive, cryptonote::block, 0xbb);
 
 VARIANT_TAG(json_archive, cryptonote::txin_gen, "gen");
 VARIANT_TAG(json_archive, cryptonote::txin_to_script, "script");
-VARIANT_TAG(json_archive, cryptonote::txin_to_scripthash, "scripthash");
+VARIANT_TAG(json_archive, cryptonote::txin_to_fcmp_pp_v1, "in_fcmp_pp_v1");
 VARIANT_TAG(json_archive, cryptonote::txin_to_key, "key");
 VARIANT_TAG(json_archive, cryptonote::txout_to_script, "script");
-VARIANT_TAG(json_archive, cryptonote::txout_to_carrot_v1, "carrot_v1");
+VARIANT_TAG(json_archive, cryptonote::txout_to_fcmp_pp_v1, "out_fcmp_pp_v1");
 VARIANT_TAG(json_archive, cryptonote::txout_to_key, "key");
 VARIANT_TAG(json_archive, cryptonote::txout_to_tagged_key, "tagged_key");
 VARIANT_TAG(json_archive, cryptonote::transaction, "tx");
@@ -787,10 +810,10 @@ VARIANT_TAG(json_archive, cryptonote::block, "block");
 
 VARIANT_TAG(debug_archive, cryptonote::txin_gen, "gen");
 VARIANT_TAG(debug_archive, cryptonote::txin_to_script, "script");
-VARIANT_TAG(debug_archive, cryptonote::txin_to_scripthash, "scripthash");
+VARIANT_TAG(debug_archive, cryptonote::txin_to_fcmp_pp_v1, "in_fcmp_pp_v1");
 VARIANT_TAG(debug_archive, cryptonote::txin_to_key, "key");
 VARIANT_TAG(debug_archive, cryptonote::txout_to_script, "script");
-VARIANT_TAG(debug_archive, cryptonote::txout_to_carrot_v1, "carrot_v1");
+VARIANT_TAG(debug_archive, cryptonote::txout_to_fcmp_pp_v1, "out_fcmp_pp_v1");
 VARIANT_TAG(debug_archive, cryptonote::txout_to_key, "key");
 VARIANT_TAG(debug_archive, cryptonote::txout_to_tagged_key, "tagged_key");
 VARIANT_TAG(debug_archive, cryptonote::transaction, "tx");

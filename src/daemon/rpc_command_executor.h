@@ -98,7 +98,7 @@ public:
 
   bool print_transaction(crypto::hash transaction_hash, bool include_metadata, bool include_hex, bool include_json);
 
-  bool is_key_image_spent(const crypto::key_image &ki);
+  bool is_key_image_spent(const cryptonote::key_image_v &ki);
 
   bool print_transaction_pool_long();
 

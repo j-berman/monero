@@ -964,79 +964,120 @@ namespace cryptonote
     RPC_TRACKER(is_key_image_spent);
 
     const bool restricted = m_restricted && ctx;
-    if (restricted && req.key_images.size() > RESTRICTED_SPENT_KEY_IMAGES_COUNT)
+    if (restricted && (req.key_images.size() + req.key_images_384.size()) > RESTRICTED_SPENT_KEY_IMAGES_COUNT)
     {
       res.status = "Too many key images queried in restricted mode";
       return true;
     }
 
     // parse key images from request
-    std::vector<crypto::key_image> key_images;
-    for(const auto& ki_hex_str: req.key_images)
+    const auto collect_parsed_kis = [&res](const auto &ki_hex_strs, auto &kis_out) -> bool
     {
-      blobdata b;
-      if(!string_tools::parse_hexstr_to_binbuff(ki_hex_str, b))
+      for(const auto& ki_hex_str: ki_hex_strs)
       {
-        res.status = "Failed to parse hex representation of key image";
-        return true;
+        auto &next_ki = kis_out.emplace_back();
+        if (ki_hex_str.size() != sizeof(next_ki) * 2)
+        {
+          res.status = "Failed, key image size mismatch";
+          return false;
+        }
+
+        blobdata b;
+        if(!string_tools::parse_hexstr_to_binbuff(ki_hex_str, b))
+        {
+          res.status = "Failed to parse hex representation of key image";
+          return false;
+        }
+        if (b.size() == sizeof(next_ki))
+        {
+          memcpy(&next_ki, b.data(), sizeof(next_ki));
+        }
+        else
+        {
+          res.status = "Failed, key image size mismatch";
+          return false;
+        }
       }
-      if(b.size() != sizeof(crypto::key_image))
-      {
-        res.status = "Failed, size of data mismatch";
-        return true;
-      }
-      crypto::key_image &ki = key_images.emplace_back();
-      memcpy(&ki, b.data(), sizeof(crypto::key_image));
-    }
+      return true;
+    };
+
+    std::vector<crypto::key_image> key_images;
+    std::vector<crypto::key_image_384> key_images_384;
+    if (!collect_parsed_kis(req.key_images, key_images))
+      return true;
+    if (!collect_parsed_kis(req.key_images_384, key_images_384))
+      return true;
 
     // check key images in blockchain
     std::vector<bool> spent_status;
-    bool r = m_core.are_key_images_spent(key_images, spent_status);
-    if (!r || spent_status.size() != key_images.size())
+    std::vector<bool> spent_status_384;
+    bool r = m_core.are_key_images_spent(key_images, key_images_384, spent_status, spent_status_384);
+    if (!r || spent_status.size() != key_images.size() || spent_status_384.size() != key_images_384.size())
     {
       res.status = "Failed";
       return true;
     }
-    res.spent_status.clear();
-    res.spent_status.reserve(spent_status.size());
-    for (size_t n = 0; n < spent_status.size(); ++n)
-      res.spent_status.push_back(spent_status[n] ? COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_BLOCKCHAIN : COMMAND_RPC_IS_KEY_IMAGE_SPENT::UNSPENT);
+
+    const auto prep_spent_status_res = [](const auto &spent_status_in, auto &spent_status_out)
+    {
+      spent_status_out.clear();
+      spent_status_out.reserve(spent_status_in.size());
+      for (size_t n = 0; n < spent_status_in.size(); ++n)
+        spent_status_out.push_back(spent_status_in[n] ? COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_BLOCKCHAIN : COMMAND_RPC_IS_KEY_IMAGE_SPENT::UNSPENT);
+    };
+    prep_spent_status_res(spent_status, res.spent_status);
+    prep_spent_status_res(spent_status_384, res.spent_status_384);
 
     // filter out known spent key images
     std::vector<crypto::key_image> filtered_key_images;
+    std::vector<crypto::key_image_384> filtered_key_images_384;
     std::vector<std::size_t> filtered_key_image_idxs;
-    filtered_key_images.reserve(key_images.size());
-    filtered_key_image_idxs.reserve(key_images.size());
-    for (std::size_t i = 0; i < key_images.size(); ++i)
+    std::vector<std::size_t> filtered_key_image_idxs_384;
+    const auto filter_known_spents = [&res](const auto &kis, const auto &spent_status_in, auto &filtered_kis, auto &filtered_kis_idxs) -> bool
     {
-      if (!spent_status.at(i))
+      filtered_kis.reserve(kis.size());
+      for (std::size_t i = 0; i < kis.size(); ++i)
       {
-        filtered_key_images.push_back(key_images.at(i));
-        filtered_key_image_idxs.push_back(i);
+        if (!spent_status_in.at(i))
+        {
+          filtered_kis.push_back(kis.at(i));
+          filtered_kis_idxs.push_back(i);
+        }
       }
-    }
-    if (filtered_key_images.size() != filtered_key_image_idxs.size())
-    {
-      res.status = "Failed";
+      if (filtered_kis.size() != filtered_kis_idxs.size())
+      {
+        res.status = "Failed";
+        return false;
+      }
       return true;
-    }
+    };
+    if (!filter_known_spents(key_images, spent_status, filtered_key_images, filtered_key_image_idxs))
+      return true;
+    if (!filter_known_spents(key_images_384, spent_status_384, filtered_key_images_384, filtered_key_image_idxs_384))
+      return true;
 
     // check the pool too
     spent_status.clear();
-    r = m_core.are_key_images_spent_in_pool(filtered_key_images, spent_status);
-    if (!r || spent_status.size() != filtered_key_images.size())
+    spent_status_384.clear();
+    r = m_core.are_key_images_spent_in_pool(filtered_key_images, filtered_key_images_384, spent_status, spent_status_384);
+    if (!r || spent_status.size() != filtered_key_images.size() || spent_status_384.size() != filtered_key_images_384.size())
     {
       res.status = "Failed";
       return true;
     }
-    for (std::size_t i = 0; i < spent_status.size(); ++i)
+    const auto set_spent_status_res = [](const auto &spent_status_in, const auto &filtered_idxs, auto &spent_status_out)
     {
-      if (spent_status.at(i))
+      for (std::size_t i = 0; i < spent_status_in.size(); ++i)
       {
-        const std::size_t res_idx = filtered_key_image_idxs.at(i);
-        res.spent_status.at(res_idx) = COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_POOL;
+        if (spent_status_in.at(i))
+        {
+          const std::size_t res_idx = filtered_idxs.at(i);
+          spent_status_out.at(res_idx) = COMMAND_RPC_IS_KEY_IMAGE_SPENT::SPENT_IN_POOL;
+        }
       }
-    }
+    };
+    set_spent_status_res(spent_status, filtered_key_image_idxs, res.spent_status);
+    set_spent_status_res(spent_status_384, filtered_key_image_idxs_384, res.spent_status_384);
 
     res.status = CORE_RPC_STATUS_OK;
     return true;

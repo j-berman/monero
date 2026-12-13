@@ -34,29 +34,15 @@
 #include "serialization/crypto.h"
 #include "serialization/debug_archive.h"
 #include "serialization/json_archive.h"
-#include "serialization/variant.h"
 
 
-BEGIN_SERIALIZE_OBJECT_FN(fcmp_pp::LegacyOutputPair)
+VARIANT_TAG(binary_archive, fcmp_pp::FcmpPpOutput, 0x70);
+
+VARIANT_TAG(json_archive, fcmp_pp::FcmpPpOutput, "fcmp_pp_output");
+
+VARIANT_TAG(debug_archive, fcmp_pp::FcmpPpOutput, "fcmp_pp_output");
+
+BEGIN_SERIALIZE_OBJECT_FN(fcmp_pp::FcmpPpOutput)
     FIELD_F(output_pubkey)
     FIELD_F(commitment)
-END_SERIALIZE()
-
-BEGIN_SERIALIZE_OBJECT_FN(fcmp_pp::CarrotOutputPairV1)
-    FIELD_F(output_pubkey)
-    FIELD_F(commitment)
-END_SERIALIZE()
-
-VARIANT_TAG(binary_archive, fcmp_pp::LegacyOutputPair, 0x70);
-VARIANT_TAG(binary_archive, fcmp_pp::CarrotOutputPairV1, 0x71);
-
-VARIANT_TAG(json_archive, fcmp_pp::LegacyOutputPair, "legacy_out_pair");
-VARIANT_TAG(json_archive, fcmp_pp::CarrotOutputPairV1, "carrot_out_pair_v1");
-
-VARIANT_TAG(debug_archive, fcmp_pp::LegacyOutputPair, "legacy_out_pair");
-VARIANT_TAG(debug_archive, fcmp_pp::CarrotOutputPairV1, "carrot_out_pair_v1");
-
-BEGIN_SERIALIZE_OBJECT_FN(fcmp_pp::UnifiedOutput)
-    FIELD_F(unified_id)
-    FIELD_F(output_pair)
 END_SERIALIZE()

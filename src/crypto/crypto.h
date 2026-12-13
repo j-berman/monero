@@ -61,6 +61,14 @@ namespace crypto {
     char data[32];
   };
 
+  struct ec_point_384 {
+    char data[48];
+  };
+
+  struct ec_scalar_384 {
+    char data[48];
+  };
+
   struct public_key: ec_point {
     friend class crypto_ops;
   };
@@ -80,6 +88,10 @@ namespace crypto {
     friend class crypto_ops;
   };
 
+  struct key_image_384: ec_point_384 {
+    friend class crypto_ops;
+  };
+
   struct signature {
     ec_scalar c, r;
     friend class crypto_ops;
@@ -96,7 +108,8 @@ namespace crypto {
   static_assert(sizeof(ec_point) == 32 && sizeof(ec_scalar) == 32 &&
     sizeof(public_key) == 32 && sizeof(public_key_memsafe) == 32 && sizeof(secret_key) == 32 &&
     sizeof(key_derivation) == 32 && sizeof(key_image) == 32 &&
-    sizeof(signature) == 64 && sizeof(view_tag) == 1, "Invalid structure size");
+    sizeof(signature) == 64 && sizeof(view_tag) == 1 &&
+    sizeof(ec_point_384) == 48 && sizeof(ec_scalar_384) == 48 && sizeof(key_image_384) == 48, "Invalid structure size");
 
   static const ec_point EC_I = {1};
 
@@ -294,6 +307,7 @@ namespace crypto {
     crypto_ops::derive_view_tag(derivation, output_index, vt);
   }
 
+  // TODO: ec_point_384
   inline void unbiased_hash_to_ec(const unsigned char *preimage, const std::size_t length, ec_point &res) {
     crypto_ops::unbiased_hash_to_ec(preimage, length, res);
   }
@@ -311,6 +325,8 @@ namespace crypto {
   std::ostream &operator <<(std::ostream &o, const crypto::signature &v);
   std::ostream &operator <<(std::ostream &o, const crypto::view_tag &v);
   std::ostream &operator <<(std::ostream &o, const crypto::ec_point &v);
+  std::ostream &operator <<(std::ostream &o, const crypto::ec_point_384 &v);
+  std::ostream &operator <<(std::ostream &o, const crypto::key_image_384 &v);
 
   const extern crypto::public_key null_pkey;
   const extern crypto::secret_key null_skey;
@@ -322,12 +338,14 @@ namespace crypto {
 }
 
 // type conversions for easier calls to sc_add(), sc_sub(), hash functions
-inline unsigned char* to_bytes(crypto::ec_scalar &scalar) { return &reinterpret_cast<unsigned char&>(scalar); }
-inline const unsigned char* to_bytes(const crypto::ec_scalar &scalar) { return &reinterpret_cast<const unsigned char&>(scalar); }
 inline unsigned char* to_bytes(crypto::ec_point &point) { return &reinterpret_cast<unsigned char&>(point); }
 inline const unsigned char* to_bytes(const crypto::ec_point &point) { return &reinterpret_cast<const unsigned char&>(point); }
 inline unsigned char* to_bytes(crypto::ec_coord &coord) { return &reinterpret_cast<unsigned char&>(coord); }
 inline const unsigned char* to_bytes(const crypto::ec_coord &coord) { return &reinterpret_cast<const unsigned char&>(coord); }
+inline unsigned char* to_bytes(crypto::ec_point_384 &point) { return &reinterpret_cast<unsigned char&>(point); }
+inline const unsigned char* to_bytes(const crypto::ec_point_384 &point) { return &reinterpret_cast<const unsigned char&>(point); }
+inline unsigned char* to_bytes(crypto::ec_scalar_384 &scalar) { return &reinterpret_cast<unsigned char&>(scalar); }
+inline const unsigned char* to_bytes(const crypto::ec_scalar_384 &scalar) { return &reinterpret_cast<const unsigned char&>(scalar); }
 
 CRYPTO_MAKE_HASHABLE(ec_point)
 CRYPTO_MAKE_HASHABLE(public_key)
@@ -336,3 +354,5 @@ CRYPTO_MAKE_HASHABLE_CONSTANT_TIME(public_key_memsafe)
 CRYPTO_MAKE_HASHABLE(key_image)
 CRYPTO_MAKE_COMPARABLE(signature)
 CRYPTO_MAKE_COMPARABLE(view_tag)
+CRYPTO_MAKE_HASHABLE(ec_point_384)
+CRYPTO_MAKE_HASHABLE(key_image_384)

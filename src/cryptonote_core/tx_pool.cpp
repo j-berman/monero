@@ -532,39 +532,61 @@ namespace cryptonote
 
     // collect key images for existing TXID, *should* be empty or matches set in `tx`
     std::unordered_set<crypto::key_image> existing_tx_key_images;
-    existing_tx_key_images.reserve(tx.vin.size());
-    const auto existing_tx_range = m_spent_key_images.right.equal_range(id);
-    for (auto it = existing_tx_range.first; it != existing_tx_range.second; ++it) {
-      existing_tx_key_images.insert(it->second);
-    }
+    std::unordered_set<crypto::key_image_384> existing_tx_key_images_384;
+    const auto collect_existing = [&tx, &id](const auto &container_in, auto &container_out)
+    {
+      container_out.reserve(tx.vin.size());
+      const auto existing_tx_range = container_in.equal_range(id);
+        for (auto it = existing_tx_range.first; it != existing_tx_range.second; ++it) {
+          container_out.insert(it->second);
+        }
+    };
+    collect_existing(m_spent_key_images.k_imgs.right, existing_tx_key_images);
+    collect_existing(m_spent_key_images.k_imgs_384.right, existing_tx_key_images_384);
 
     for(const auto& in: tx.vin)
     {
-      CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, txin, false);
+      const bool is_fcmp_pp = in.type() == typeid(txin_to_fcmp_pp_v1);
+      const bool is_legacy = in.type() == typeid(txin_to_key);
+      CHECK_AND_ASSERT_MES(is_fcmp_pp || is_legacy, false, "tx_memory_pool::insert_key_images: bad tx input type");
 
       // Only allow multiple txes per key-image if kept-by-block. Only allow
       // the same txid if going from local/stem->fluff.
 
       if (tx_relay != relay_method::block)
       {
-        const auto range = m_spent_key_images.left.equal_range(txin.k_image);
-        const auto it = range.first;
-        const bool no_other_tx = (it == range.second) || (it->second == id && std::next(it) == range.second);
-        CHECK_AND_ASSERT_MES(no_other_tx, false,
-          "insert_key_images: trying to insert multiple non-kept-by-block tx for existing key image:" << ENDL
-          << "  tx_relay=" << unsigned(tx_relay) << ENDL
-          << "  txin.k_image=" << txin.k_image << ENDL
-          << "  tx_id=" << id);
+        const auto check = [&id, tx_relay](const auto &container, auto &k_image) -> bool
+        {
+          const auto range = container.left.equal_range(k_image);
+          const auto it = range.first;
+          const bool no_other_tx = (it == range.second) || (it->second == id && std::next(it) == range.second);
+          CHECK_AND_ASSERT_MES(no_other_tx, false,
+            "insert_key_images: trying to insert multiple non-kept-by-block tx for existing key image:" << ENDL
+            << "  tx_relay=" << unsigned(tx_relay) << ENDL
+            << "  k_image=" << k_image << ENDL
+            << "  tx_id=" << id);
+          return true;
+        };
+        bool r = false;
+        if (is_fcmp_pp)
+          r = check(m_spent_key_images.k_imgs_384, key_image_384_cref(in));
+        if (is_legacy)
+          r = check(m_spent_key_images.k_imgs, key_image_legacy_cref(in));
+        CHECK_AND_ASSERT_MES(r, false, "Failed insert key images");
       }
 
-      if (!existing_tx_key_images.insert(txin.k_image).second)
+      const bool is_existing = (is_fcmp_pp && !existing_tx_key_images_384.insert(key_image_384_cref(in)).second)
+          || (is_legacy && !existing_tx_key_images.insert(key_image_legacy_cref(in)).second);
+      if (is_existing)
       {
         if (!previously_private)
           previously_private = !m_blockchain.txpool_tx_matches_category(id, relay_category::legacy);
         CHECK_AND_ASSERT_MES(previously_private, false, "internal error: try to insert duplicate iterator in key_image set");
       }
-      else
-        m_spent_key_images.insert(key_images_container::value_type(txin.k_image, id));
+      else if (is_fcmp_pp)
+        m_spent_key_images.k_imgs_384.insert({key_image_384_cref(in), id});
+      else if (is_legacy)
+        m_spent_key_images.k_imgs.insert({key_image_legacy_cref(in), id});
     }
     ++m_cookie;
     return true;
@@ -578,7 +600,11 @@ namespace cryptonote
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
 
-    const size_t n_kis_erased = m_spent_key_images.right.erase(actual_hash);
+    const size_t n_legacy_kis_erased = m_spent_key_images.k_imgs.right.erase(actual_hash);
+    const size_t n_kis_384_erased = m_spent_key_images.k_imgs_384.right.erase(actual_hash);
+
+    const size_t n_kis_erased = n_legacy_kis_erased + n_kis_384_erased;
+
     CHECK_AND_ASSERT_MES(n_kis_erased == tx.vin.size(), false,
       "Erased wrong number of TXID<->KI entries in in-memory cache for TXID" << actual_hash
       << ". Expected " << tx.vin.size() << " vs actual " << n_kis_erased);
@@ -1394,28 +1420,34 @@ namespace cryptonote
       return true;
     }, true, relay_category::all);
 
-    for (auto ki_it = m_spent_key_images.left.begin(); ki_it != m_spent_key_images.left.end();) {
-      const crypto::key_image& k_image = ki_it->first;
-      const auto ki_range = m_spent_key_images.left.equal_range(k_image);
-      assert(ki_range.first == ki_it);
-      assert(ki_range.first != ki_range.second);
-      spent_key_image_info ki;
-      ki.id_hash = epee::string_tools::pod_to_hex(k_image);
-      for (; ki_it != ki_range.second; ++ki_it)
-      {
-        const crypto::hash &tx_id_hash = ki_it->second;
-        if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::all))
-          ki.txs_hashes.push_back(epee::string_tools::pod_to_hex(tx_id_hash));
-      }
+    const auto getter = [this, &tx_infos, &key_image_infos](const auto &container)
+    {
+      for (auto ki_it = container.left.begin(); ki_it != container.left.end();) {
+        const auto& k_image = ki_it->first;
+        const auto ki_range = container.left.equal_range(k_image);
+        assert(ki_range.first == ki_it);
+        assert(ki_range.first != ki_range.second);
+        spent_key_image_info ki;
+        ki.id_hash = epee::string_tools::pod_to_hex(k_image);
+        for (; ki_it != ki_range.second; ++ki_it)
+        {
+          const crypto::hash &tx_id_hash = ki_it->second;
+          if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::all))
+            ki.txs_hashes.push_back(epee::string_tools::pod_to_hex(tx_id_hash));
+        }
 
-      // Only return key images for which we have at least one tx that we can show for them
-      if (!ki.txs_hashes.empty())
-        key_image_infos.push_back(std::move(ki));
-    }
+        // Only return key images for which we have at least one tx that we can show for them
+        if (!ki.txs_hashes.empty())
+          key_image_infos.push_back(std::move(ki));
+      }
+    };
+    getter(m_spent_key_images.k_imgs);
+    getter(m_spent_key_images.k_imgs_384);
+
     return true;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes& key_image_infos) const
+  bool tx_memory_pool::get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes_t& key_image_infos) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
@@ -1448,41 +1480,52 @@ namespace cryptonote
       return true;
     }, true, relay_category::broadcasted);
 
-    for (auto ki_it = m_spent_key_images.left.begin(); ki_it != m_spent_key_images.left.end();) {
-      const crypto::key_image& k_image = ki_it->first;
-      const auto ki_range = m_spent_key_images.left.equal_range(k_image);
-      assert(ki_range.first == ki_it);
-      assert(ki_range.first != ki_range.second);
-      std::vector<crypto::hash> tx_hashes;
-      for (; ki_it != ki_range.second; ++ki_it)
-      {
-        const crypto::hash &tx_id_hash = ki_it->second;
-        if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::broadcasted))
-          tx_hashes.push_back(tx_id_hash);
+    const auto getter = [this](const auto &container, auto &k_infos_inout)
+    {
+      for (auto ki_it = container.left.begin(); ki_it != container.left.end();) {
+        const auto& k_image = ki_it->first;
+        const auto ki_range = container.left.equal_range(k_image);
+        assert(ki_range.first == ki_it);
+        assert(ki_range.first != ki_range.second);
+        std::vector<crypto::hash> tx_hashes;
+        for (; ki_it != ki_range.second; ++ki_it)
+        {
+          const crypto::hash &tx_id_hash = ki_it->second;
+          if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::broadcasted))
+            tx_hashes.push_back(tx_id_hash);
+        }
+
+        if (!tx_hashes.empty())
+          k_infos_inout[k_image] = std::move(tx_hashes);
       }
+    };
+    getter(m_spent_key_images.k_imgs, key_image_infos.k_imgs);
+    getter(m_spent_key_images.k_imgs_384, key_image_infos.k_imgs_384);
 
-      if (!tx_hashes.empty())
-        key_image_infos[k_image] = std::move(tx_hashes);
-
-    }
     return true;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::check_for_key_images(const std::vector<crypto::key_image>& key_images, std::vector<bool>& spent) const
+  bool tx_memory_pool::check_for_key_images(const std::vector<crypto::key_image>& key_images, const std::vector<crypto::key_image_384>& key_images_384, std::vector<bool>& spent, std::vector<bool>& spent_384) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
 
-    spent.clear();
-
-    for (const auto& image : key_images)
+    const auto check = [this](const auto &kis_in, const auto &container, auto &spent_out)
     {
-      bool is_spent = false;
-      const auto ki_range = m_spent_key_images.left.equal_range(image);
-      for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
-        is_spent |= m_blockchain.txpool_tx_matches_category(ki_it->second, relay_category::broadcasted);
-      spent.push_back(is_spent);
-    }
+      spent_out.clear();
+
+      for (const auto& image : kis_in)
+      {
+        bool is_spent = false;
+        const auto ki_range = container.left.equal_range(image);
+        for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+          is_spent |= m_blockchain.txpool_tx_matches_category(ki_it->second, relay_category::broadcasted);
+        spent_out.push_back(is_spent);
+      }
+    };
+
+    check(key_images, m_spent_key_images.k_imgs, spent);
+    check(key_images_384, m_spent_key_images.k_imgs_384, spent_384);
 
     return true;
   }
@@ -1530,27 +1573,51 @@ namespace cryptonote
     CRITICAL_REGION_LOCAL1(m_blockchain);
     for(const auto& in: tx.vin)
     {
-      if (in.type() != typeid(txin_to_key))
-        continue;
-      const auto &tokey_in = boost::get<txin_to_key>(in);
-      if(have_tx_keyimg_as_spent(tokey_in.k_image, txid))
-         return true;
+      if (in.type() == typeid(txin_to_key))
+      {
+        const auto &tokey_in = boost::get<txin_to_key>(in);
+        if(have_tx_keyimg_as_spent(tokey_in.k_image, txid))
+          return true;
+      }
+      else if (in.type() == typeid(txin_to_fcmp_pp_v1))
+      {
+        const auto &tokey_fcmp_pp = boost::get<txin_to_fcmp_pp_v1>(in);
+        if(have_tx_keyimg_as_spent(tokey_fcmp_pp.k_image, txid))
+          return true;
+      }
+      else
+      {
+        LOG_ERROR("tx_memory_pool::have_tx_keyimges_as_spent: unexpected type");
+        return true;
+      }
     }
     return false;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::have_tx_keyimg_as_spent(const crypto::key_image& key_im, const crypto::hash& txid) const
+  bool tx_memory_pool::have_tx_keyimg_as_spent(const cryptonote::key_image_v& key_im, const crypto::hash& txid) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
-    const auto ki_range = m_spent_key_images.left.equal_range(key_im);
-    for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+
+    const auto check = [this, &txid](const auto &container, const auto &k_img) -> bool
     {
-      // If another tx is using the key image, always return as spent.
-      // See `insert_key_images`.
-      if (ki_it->second != txid || m_blockchain.txpool_tx_matches_category(txid, relay_category::legacy))
-        return true;
-    }
-    return false;
+      const auto ki_range = container.left.equal_range(k_img);
+      for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+      {
+        // If another tx is using the key image, always return as spent.
+        // See `insert_key_images`.
+        if (ki_it->second != txid || m_blockchain.txpool_tx_matches_category(txid, relay_category::legacy))
+          return true;
+      }
+      return false;
+    };
+
+    if (key_im.type() == typeid(crypto::key_image_384))
+      return check(m_spent_key_images.k_imgs_384, boost::get<crypto::key_image_384>(key_im));
+    else if (key_im.type() == typeid(crypto::key_image))
+      return check(m_spent_key_images.k_imgs, boost::get<crypto::key_image>(key_im));
+
+    LOG_ERROR("Unexpected type in tx_memory_pool::have_tx_keyimg_as_spent");
+    return true;
   }
   //---------------------------------------------------------------------------------
   void tx_memory_pool::lock() const
@@ -1674,10 +1741,11 @@ namespace cryptonote
     LockedTXN lock(m_blockchain.get_db());
     for(size_t i = 0; i!= tx.vin.size(); i++)
     {
-      CHECKED_GET_SPECIFIC_VARIANT(tx.vin[i], const txin_to_key, itk, void());
-      const auto ki_range = m_spent_key_images.left.equal_range(itk.k_image);
-      for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+      const auto mark = [this, &changed, &changed_txids](const auto &container, const auto &k_image)
       {
+        const auto ki_range = container.left.equal_range(k_image);
+        for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+        {
           const crypto::hash &txid = ki_it->second;
           txpool_tx_meta_t meta;
           if (!m_blockchain.get_txpool_tx_meta(txid, meta))
@@ -1688,7 +1756,7 @@ namespace cryptonote
           }
           if (!meta.double_spend_seen)
           {
-            MDEBUG("Marking " << txid << " as double spending " << itk.k_image);
+            MDEBUG("Marking " << txid << " as double spending " << k_image);
             meta.double_spend_seen = true;
             changed = true;
             changed_txids.push_back(txid);
@@ -1703,6 +1771,17 @@ namespace cryptonote
               // continue, not fatal
             }
           }
+        }
+      };
+
+      if (tx.vin[i].type() == typeid(txin_to_fcmp_pp_v1))
+        mark(m_spent_key_images.k_imgs_384, key_image_384_cref(tx.vin[i]));
+      else if (tx.vin[i].type() == typeid(txin_to_key))
+        mark(m_spent_key_images.k_imgs, key_image_legacy_cref(tx.vin[i]));
+      else
+      {
+        LOG_ERROR("Unknown key image type in mark_double_spend");
+        return void();
       }
     }
     lock.commit();
@@ -1793,6 +1872,7 @@ namespace cryptonote
     selected_backlog.reserve(std::min<size_t>(2 * median_weight / min_tx_size_approx, CRYPTONOTE_MAX_TX_PER_BLOCK));
 
     std::unordered_set<crypto::key_image> k_images;
+    std::unordered_set<crypto::key_image_384> k_images_384;
 
     LOG_PRINT_L2("Filling block template, median weight " << median_weight << ", " << m_txs_by_fee_and_receive_time.size() << " txes in the pool");
 
@@ -1908,20 +1988,23 @@ namespace cryptonote
 
       // Test key images do not conflict w/ other txs' key images in the template
       std::unordered_set<crypto::key_image> tx_k_images;
-      const auto tx_ki_range = m_spent_key_images.right.equal_range(txid);
-      bool has_ki_conflict = false;
-      for (auto ki_it = tx_ki_range.first; ki_it != tx_ki_range.second; ++ki_it)
+      std::unordered_set<crypto::key_image_384> tx_k_images_384;
+      const auto check_conflict = [&txid](const auto &container_in, const auto &other_txs_k_images, auto &container_out) -> bool
       {
-        const crypto::key_image &ki = ki_it->second;
-        if (k_images.count(ki))
+        const auto tx_ki_range = container_in.right.equal_range(txid);
+        for (auto ki_it = tx_ki_range.first; ki_it != tx_ki_range.second; ++ki_it)
         {
-          has_ki_conflict = true;
-          break;
+          const auto &ki = ki_it->second;
+          if (other_txs_k_images.count(ki))
+            return true;
+          container_out.insert(ki_it->second);
         }
-        tx_k_images.insert(ki_it->second);
-      }
+        return false;
+      };
+      const bool has_conflict = check_conflict(m_spent_key_images.k_imgs, k_images, tx_k_images)
+        || check_conflict(m_spent_key_images.k_imgs_384, k_images_384, tx_k_images_384);
 
-      if (has_ki_conflict)
+      if (has_conflict)
       {
         LOG_PRINT_L2("  key images already seen");
         continue;
@@ -1939,6 +2022,7 @@ namespace cryptonote
       fee += meta.fee;
       best_coinbase = std::max(best_coinbase, coinbase);
       k_images.merge(tx_k_images);
+      k_images_384.merge(tx_k_images_384);
       LOG_PRINT_L2("  added, new block weight " << total_weight << "/" << max_total_weight << ", coinbase " << print_money(best_coinbase));
     }
     lock.commit();

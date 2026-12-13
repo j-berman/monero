@@ -172,6 +172,7 @@ void GetTransactions::Response::fromJson(const rapidjson::Value& val)
 void KeyImagesSpent::Request::doToJson(rapidjson::Writer<epee::byte_stream>& dest) const
 {
   INSERT_INTO_JSON_OBJECT(dest, key_images, key_images);
+  INSERT_INTO_JSON_OBJECT(dest, key_images_384, key_images_384);
 }
 
 void KeyImagesSpent::Request::fromJson(const rapidjson::Value& val)
@@ -182,11 +183,13 @@ void KeyImagesSpent::Request::fromJson(const rapidjson::Value& val)
   }
 
   GET_FROM_JSON_OBJECT(val, key_images, key_images);
+  GET_FROM_JSON_OBJECT_OPT(val, key_images_384, key_images_384, std::vector<crypto::key_image_384>{});
 }
 
 void KeyImagesSpent::Response::doToJson(rapidjson::Writer<epee::byte_stream>& dest) const
 {
   INSERT_INTO_JSON_OBJECT(dest, spent_status, spent_status);
+  INSERT_INTO_JSON_OBJECT(dest, spent_status_384, spent_status_384);
 }
 
 void KeyImagesSpent::Response::fromJson(const rapidjson::Value& val)
@@ -197,6 +200,7 @@ void KeyImagesSpent::Response::fromJson(const rapidjson::Value& val)
   }
 
   GET_FROM_JSON_OBJECT(val, spent_status, spent_status);
+  GET_FROM_JSON_OBJECT_OPT(val, spent_status_384, spent_status_384, std::vector<uint64_t>{});
 }
 
 
@@ -598,7 +602,8 @@ void GetTransactionPool::Request::fromJson(const rapidjson::Value& val)
 void GetTransactionPool::Response::doToJson(rapidjson::Writer<epee::byte_stream>& dest) const
 {
   INSERT_INTO_JSON_OBJECT(dest, transactions, transactions);
-  INSERT_INTO_JSON_OBJECT(dest, key_images, key_images);
+  INSERT_INTO_JSON_OBJECT(dest, key_images, key_images.k_imgs);
+  INSERT_INTO_JSON_OBJECT(dest, key_images_384, key_images.k_imgs_384);
 }
 
 void GetTransactionPool::Response::fromJson(const rapidjson::Value& val)
@@ -609,7 +614,8 @@ void GetTransactionPool::Response::fromJson(const rapidjson::Value& val)
   }
 
   GET_FROM_JSON_OBJECT(val, transactions, transactions);
-  GET_FROM_JSON_OBJECT(val, key_images, key_images);
+  GET_FROM_JSON_OBJECT(val, key_images.k_imgs, key_images);
+  GET_FROM_JSON_OBJECT_OPT(val, key_images.k_imgs_384, key_images_384, {});
 }
 
 

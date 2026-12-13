@@ -64,9 +64,9 @@ typedef struct mdb_txn_cursors
   MDB_cursor *m_txc_tx_outputs;
 
   MDB_cursor *m_txc_spent_keys;
+  MDB_cursor *m_txc_spent_keys_384;
 
   MDB_cursor *m_txc_locked_outputs;
-  MDB_cursor *m_txc_timelocked_outputs;
   MDB_cursor *m_txc_leaves;
   MDB_cursor *m_txc_layers;
   MDB_cursor *m_txc_tree_edges;
@@ -95,8 +95,8 @@ typedef struct mdb_txn_cursors
 #define m_cur_tx_indices	m_cursors->m_txc_tx_indices
 #define m_cur_tx_outputs	m_cursors->m_txc_tx_outputs
 #define m_cur_spent_keys	m_cursors->m_txc_spent_keys
+#define m_cur_spent_keys_384	m_cursors->m_txc_spent_keys_384
 #define m_cur_locked_outputs	m_cursors->m_txc_locked_outputs
-#define m_cur_timelocked_outputs	m_cursors->m_txc_timelocked_outputs
 #define m_cur_leaves		m_cursors->m_txc_leaves
 #define m_cur_layers		m_cursors->m_txc_layers
 #define m_cur_tree_edges	m_cursors->m_txc_tree_edges
@@ -123,8 +123,8 @@ typedef struct mdb_rflags
   bool m_rf_tx_indices;
   bool m_rf_tx_outputs;
   bool m_rf_spent_keys;
+  bool m_rf_spent_keys_384;
   bool m_rf_locked_outputs;
-  bool m_rf_timelocked_outputs;
   bool m_rf_leaves;
   bool m_rf_layers;
   bool m_rf_tree_edges;
@@ -303,9 +303,15 @@ public:
 
   std::vector<std::vector<uint64_t>> get_tx_amount_output_indices(const uint64_t tx_id, size_t n_txes) const override;
 
-  bool has_key_image(const crypto::key_image& img) const override;
+  template<typename T>
+  bool has_key_image_template(const T& img) const;
+  bool has_key_image(const crypto::key_image& img) const override { return has_key_image_template(img); };
+  bool has_key_image(const crypto::key_image_384& img) const override { return has_key_image_template(img); };
 
-  std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const override;
+  template<typename T>
+  std::vector<bool> has_key_images_template(const epee::span<const T> img) const;
+  std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const override { return has_key_images_template(img);};
+  std::vector<bool> has_key_images(const epee::span<const crypto::key_image_384> img) const override { return has_key_images_template(img);};
 
   void add_txpool_tx(const crypto::hash &txid, const cryptonote::blobdata_ref &blob, const txpool_tx_meta_t& meta) override;
   void update_txpool_tx(const crypto::hash &txid, const txpool_tx_meta_t& meta) override;
@@ -328,7 +334,6 @@ public:
 
   bool for_all_txpool_txes(std::function<bool(const crypto::hash&, const txpool_tx_meta_t&, const cryptonote::blobdata_ref*)> f, bool include_blob = false, relay_category category = relay_category::broadcasted) const override;
 
-  bool for_all_key_images(std::function<bool(const crypto::key_image&)>) const override;
   bool for_blocks_range(const uint64_t& h1, const uint64_t& h2, std::function<bool(uint64_t, const crypto::hash&, const cryptonote::block&)>) const override;
   bool for_all_block_info(uint64_t start_height
     , uint64_t stop_height
@@ -348,7 +353,7 @@ public:
                             , const difficulty_type& cumulative_difficulty
                             , const uint64_t& coins_generated
                             , const std::vector<std::pair<transaction, blobdata>>& txs
-                            , const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments
+                            , const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments
                             ) override;
 
   void set_batch_transactions(bool batch_transactions) override;
@@ -386,7 +391,7 @@ public:
 
   // helper functions
   static int compare_uint64(const MDB_val *a, const MDB_val *b);
-  static int compare_little_endian_uint64(const MDB_val *a, const MDB_val *b);
+  static int compare_hash48(const MDB_val *a, const MDB_val *b);
   static int compare_hash32(const MDB_val *a, const MDB_val *b);
   static int compare_string(const MDB_val *a, const MDB_val *b);
 
@@ -412,7 +417,7 @@ private:
 
   void remove_transaction_data(const crypto::hash& tx_hash, const transaction& tx) override;
 
-  uint64_t add_output(const crypto::hash& tx_hash,
+  uint64_t add_legacy_output(const crypto::hash& tx_hash,
       const tx_out& tx_output,
       const uint64_t& local_index,
       const uint64_t unlock_time,
@@ -425,52 +430,64 @@ private:
 
   void remove_tx_outputs(const uint64_t tx_id, const transaction& tx);
 
-  void remove_output(const bool is_coinbase, const uint64_t amount, const uint64_t& out_index);
+  void remove_legacy_output(const bool is_coinbase, const uint64_t amount, const uint64_t& out_index);
 
   void prune_outputs(uint64_t amount) override;
 
-  void add_spent_key(const crypto::key_image& k_image) override;
+  template<typename T>
+  MDB_cursor *spent_keys_cursor();
 
-  void remove_spent_key(const crypto::key_image& k_image) override;
+  template<typename T>
+  MDB_cursor *spent_keys_rcursor(mdb_txn_cursors *m_cursors, MDB_txn *m_txn) const;
+
+  template<typename T>
+  void add_spent_key_template(const T& k_image);
+  void add_spent_key(const crypto::key_image& k_image) override { add_spent_key_template(k_image); }
+  void add_spent_key(const crypto::key_image_384& k_image) override { add_spent_key_template(k_image); }
+
+  template<typename T>
+  void remove_spent_key_template(const T& k_image);
+  void remove_spent_key(const crypto::key_image& k_image) override { remove_spent_key_template(k_image); }
+  void remove_spent_key(const crypto::key_image_384& k_image) override { remove_spent_key_template(k_image); }
 
   //
   // Curve tree related db calls (private)
   //
 
-  std::vector<crypto::ec_point> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) override;
+  std::vector<crypto::ec_point_384> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) override;
 
-  crypto::ec_point grow_layer(const fcmp_pp::CompressedLayerExtension &layer_extension, const uint64_t layer_idx);
+  crypto::ec_point_384 grow_layer(const fcmp_pp::CompressedLayerExtension &layer_extension, const uint64_t layer_idx);
 
   uint64_t trim_leaves(const uint64_t new_n_leaf_tuples, const uint64_t trim_block_idx) override;
 
   void trim_layers(const uint64_t new_n_leaf_tuples,
     const std::vector<uint64_t> &new_n_elems_per_layer,
-    const std::vector<crypto::ec_point> &new_tree_edge,
+    const std::vector<crypto::ec_point_384> &new_tree_edge,
     const uint64_t new_root_layer_idx) override;
 
   void trim_layer(const uint64_t new_n_elems_in_layer, const uint64_t layer_idx);
 
-  void add_locked_outs(const fcmp_pp::OutsByLastLockedBlock& outs_by_last_locked_block, const std::unordered_map<uint64_t/*unified_id*/, uint64_t/*last locked block_id*/>& timelocked_outputs) override;
+  void add_locked_coinbase_outs(const uint64_t last_locked_block, const std::vector<fcmp_pp::FcmpPpOutput> &outs) override;
 
-  std::vector<fcmp_pp::UnifiedOutput> get_outs_at_last_locked_block_idx(uint64_t block_id) const override;
+  std::vector<fcmp_pp::FcmpPpOutput> get_coinbase_outs_at_last_locked_block_idx(uint64_t block_id) const override;
 
-  void del_locked_outs_at_block_idx(uint64_t block_idx) override;
+  void del_locked_coinbase_outs_at_block_idx(uint64_t block_idx) override;
+
+  std::vector<fcmp_pp::FcmpPpOutput> get_fcmp_pp_coinbase_outs(const uint64_t block_idx) const override;
 
   uint64_t get_n_leaf_tuples() const override;
 
   uint64_t get_block_n_leaf_tuples(const uint64_t block_idx) const override;
 
-  uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point &tree_root_out) const override;
+  uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point_384 &tree_root_out) const override;
 
   uint64_t get_tree_block_idx() const override;
 
-  std::vector<crypto::ec_point> get_tree_edge(uint64_t block_id) const override;
+  std::vector<crypto::ec_point_384> get_tree_edge(uint64_t block_id) const override;
 
-  void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point> &tree_edge) override;
+  void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) override;
 
   void del_tree_meta(const uint64_t block_idx) override;
-
-  std::vector<fcmp_pp::UnifiedOutput> get_unified_outputs_by_id(const std::vector<uint64_t> &unified_ids) const;
 
   // Hard fork
   void set_hard_fork_version(uint64_t height, uint8_t version) override;
@@ -509,9 +526,6 @@ private:
   // migrate from DB version 4 to 5
   void migrate_4_5();
 
-  // migrate from DB version 5 to 7
-  void migrate_5_7();
-
   void cleanup_batch();
 
 private:
@@ -533,9 +547,9 @@ private:
   MDB_dbi m_output_amounts;
 
   MDB_dbi m_spent_keys;
+  MDB_dbi m_spent_keys_384;
 
   MDB_dbi m_locked_outputs;
-  MDB_dbi m_timelocked_outputs;
   MDB_dbi m_leaves;
   MDB_dbi m_layers;
   MDB_dbi m_tree_edges;

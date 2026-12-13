@@ -137,6 +137,14 @@ namespace rct {
         END_SERIALIZE()
     };
 
+      struct fcmpPpEcdhTuple {
+        crypto::hash8 amount;
+
+        BEGIN_SERIALIZE_OBJECT()
+          FIELD(amount)
+        END_SERIALIZE()
+    };
+
     //containers for representing amounts
     typedef uint64_t xmr_amount;
     typedef unsigned int bits[ATOMS];
@@ -323,10 +331,12 @@ namespace rct {
         keyV pseudoOuts; //C - for simple rct
         std::vector<ecdhTuple> ecdhInfo;
         ctkeyV outPk;
+        std::vector<crypto::ec_point_384> fcmpPpCommitments;
+        std::vector<fcmpPpEcdhTuple> fcmpPpEcdhInfo;
         xmr_amount txnFee; // contains b
 
         rctSigBase() :
-          type(RCTTypeNull), message{}, mixRing{}, pseudoOuts{}, ecdhInfo{}, outPk{}, txnFee(0)
+          type(RCTTypeNull), message{}, mixRing{}, pseudoOuts{}, ecdhInfo{}, outPk{}, fcmpPpCommitments{}, txnFee(0)
         {}
 
         template<bool W, template <bool> class Archive>
@@ -355,6 +365,39 @@ namespace rct {
                 ar.delimit_array();
             }
             ar.end_array();
+          }
+
+          if (type == RCTTypeFcmpPlusPlus)
+          {
+            // fcmpPpEcdhInfo
+            ar.tag("fcmpPpEcdhInfo");
+            ar.begin_array();
+            PREPARE_CUSTOM_VECTOR_SERIALIZATION(outputs, fcmpPpEcdhInfo, sizeof(crypto::hash8));
+            if (fcmpPpEcdhInfo.size() != outputs)
+              return false;
+
+            for (size_t i = 0; i < outputs; ++i)
+            {
+              FIELDS(fcmpPpEcdhInfo[i])
+              if (outputs - i > 1)
+                ar.delimit_array();
+            }
+            ar.end_array();
+
+            // fcmpPpCommitments
+            ar.tag("fcmpPpCommitments");
+            ar.begin_array();
+            PREPARE_CUSTOM_VECTOR_SERIALIZATION(outputs, fcmpPpCommitments, sizeof(crypto::ec_point_384));
+            if (fcmpPpCommitments.size() != outputs)
+              return false;
+            for (size_t i = 0; i < outputs; ++i)
+            {
+              FIELDS(fcmpPpCommitments[i])
+              if (outputs - i > 1)
+                ar.delimit_array();
+            }
+            ar.end_array();
+            return ar.good();
           }
 
           ar.tag("ecdhInfo");
@@ -410,10 +453,18 @@ namespace rct {
         BEGIN_SERIALIZE_OBJECT()
           FIELD(type)
           FIELD(message)
-          FIELD(mixRing)
-          FIELD(pseudoOuts)
-          FIELD(ecdhInfo)
-          FIELD(outPk)
+          if (type == RCTTypeFcmpPlusPlus)
+          {
+            FIELD(fcmpPpEcdhInfo)
+            FIELD(fcmpPpCommitments)
+          }
+          else
+          {
+            FIELD(mixRing)
+            FIELD(pseudoOuts)
+            FIELD(ecdhInfo)
+            FIELD(outPk)
+          }
           VARINT_FIELD(txnFee)
         END_SERIALIZE()
     };
@@ -425,6 +476,8 @@ namespace rct {
         std::vector<clsag> CLSAGs;
         keyV pseudoOuts; //C - for simple rct
         // FCMP data
+        std::vector<uint8_t> range_proof_384; // TODO
+        std::vector<crypto::ec_point_384> fcmp_pp_pseudo_outs;
         uint64_t reference_block{0}; // used to get the tree root as of when this reference block index enters the chain
         uint8_t n_tree_layers{0}; // number of layers in the tree as of the block when the reference block index enters the chain
         fcmp_pp::FcmpPpProof fcmp_pp; // FCMP++ SAL and membership proof
@@ -444,7 +497,13 @@ namespace rct {
             return ar.good();
           if (type != RCTTypeFull && type != RCTTypeSimple && type != RCTTypeBulletproof && type != RCTTypeBulletproof2 && type != RCTTypeCLSAG && type != RCTTypeBulletproofPlus && type != RCTTypeFcmpPlusPlus)
             return false;
-          if (type == RCTTypeBulletproofPlus || type == RCTTypeFcmpPlusPlus)
+          if (type == RCTTypeFcmpPlusPlus)
+          {
+            // TODO
+            static_assert(MAX_HF_VERSION == 16, "Implement range proof for fcmp++-384");
+            FIELD(range_proof_384)
+          }
+          else if (type == RCTTypeBulletproofPlus)
           {
             uint32_t nbp = bulletproofs_plus.size();
             VARINT_FIELD(nbp)
@@ -622,7 +681,7 @@ namespace rct {
             }
             ar.end_array();
           }
-          if (type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus || type == RCTTypeFcmpPlusPlus)
+          if (type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus)
           {
             ar.tag("pseudoOuts");
             ar.begin_array();
@@ -637,6 +696,21 @@ namespace rct {
             }
             ar.end_array();
           }
+          if (type == RCTTypeFcmpPlusPlus)
+          {
+            ar.tag("fcmp_pp_pseudo_outs");
+            ar.begin_array();
+            PREPARE_CUSTOM_VECTOR_SERIALIZATION(inputs, fcmp_pp_pseudo_outs, sizeof(crypto::ec_point_384));
+            if (fcmp_pp_pseudo_outs.size() != inputs)
+              return false;
+            for (size_t i = 0; i < inputs; ++i)
+            {
+              FIELDS(fcmp_pp_pseudo_outs[i])
+              if (inputs - i > 1)
+                ar.delimit_array();
+            }
+            ar.end_array();
+          }
           return ar.good();
         }
     };
@@ -645,12 +719,14 @@ namespace rct {
 
         keyV& get_pseudo_outs()
         {
-          return type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus || type == RCTTypeFcmpPlusPlus ? p.pseudoOuts : pseudoOuts;
+          assert(type != RCTTypeFcmpPlusPlus);
+          return type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus ? p.pseudoOuts : pseudoOuts;
         }
 
         keyV const& get_pseudo_outs() const
         {
-          return type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus || type == RCTTypeFcmpPlusPlus ? p.pseudoOuts : pseudoOuts;
+          assert(type != RCTTypeFcmpPlusPlus);
+          return type == RCTTypeBulletproof || type == RCTTypeBulletproof2 || type == RCTTypeCLSAG || type == RCTTypeBulletproofPlus ? p.pseudoOuts : pseudoOuts;
         }
 
         BEGIN_SERIALIZE_OBJECT()
@@ -664,11 +740,16 @@ namespace rct {
           FIELD_N("CLSAGs", p.CLSAGs)
           if (type == RCTTypeFcmpPlusPlus)
           {
+            FIELD_N("range_proof_384", p.range_proof_384)
             VARINT_FIELD_N("reference_block", p.reference_block)
             FIELD_N("n_tree_layers", p.n_tree_layers)
             FIELD_N("fcmp_pp", p.fcmp_pp)
+            FIELD_N("fcmp_pp_pseudo_outs", p.fcmp_pp_pseudo_outs)
           }
-          FIELD_N("pseudoOuts", p.pseudoOuts)
+          else
+          {
+            FIELD_N("pseudoOuts", p.pseudoOuts)
+          }
           ar.end_object();
         END_SERIALIZE()
     };

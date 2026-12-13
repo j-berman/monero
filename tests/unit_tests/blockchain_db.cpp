@@ -450,10 +450,10 @@ TYPED_TEST(BlockchainDBTest, AddBlock)
   // no blocks have been added yet (because genesis has no parent).
   //ASSERT_THROW(this->m_db->add_block(this->m_blocks[1], t_sizes[1], t_sizes[1], t_diffs[1], t_coins[1], this->m_txs[1]), BLOCK_PARENT_DNE);
 
-  std::unordered_map<uint64_t, rct::key> transparent_amount_commitments1;
-  std::unordered_map<uint64_t, rct::key> transparent_amount_commitments2;
-  cryptonote::collect_transparent_amount_commitments(this->m_blocks[0].first.miner_tx, this->m_txs[0], transparent_amount_commitments1);
-  cryptonote::collect_transparent_amount_commitments(this->m_blocks[1].first.miner_tx, this->m_txs[1], transparent_amount_commitments2);
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments1;
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments2;
+  cryptonote::collect_fcmp_pp_coinbase_amount_commitments(this->m_blocks[0].first.miner_tx, transparent_amount_commitments1);
+  cryptonote::collect_fcmp_pp_coinbase_amount_commitments(this->m_blocks[1].first.miner_tx, transparent_amount_commitments2);
 
   ASSERT_NO_THROW(this->m_db->add_block(this->m_blocks[0], t_sizes[0], t_sizes[0], t_diffs[0], t_coins[0], this->m_txs[0], transparent_amount_commitments1));
   ASSERT_NO_THROW(this->m_db->add_block(this->m_blocks[1], t_sizes[1], t_sizes[1], t_diffs[1], t_coins[1], this->m_txs[1], transparent_amount_commitments2));
@@ -495,10 +495,10 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
 
   db_wtxn_guard guard(this->m_db);
 
-  std::unordered_map<uint64_t, rct::key> transparent_amount_commitments1;
-  std::unordered_map<uint64_t, rct::key> transparent_amount_commitments2;
-  cryptonote::collect_transparent_amount_commitments(this->m_blocks[0].first.miner_tx, this->m_txs[0], transparent_amount_commitments1);
-  cryptonote::collect_transparent_amount_commitments(this->m_blocks[1].first.miner_tx, this->m_txs[1], transparent_amount_commitments2);
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments1;
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments2;
+  cryptonote::collect_fcmp_pp_coinbase_amount_commitments(this->m_blocks[0].first.miner_tx, transparent_amount_commitments1);
+  cryptonote::collect_fcmp_pp_coinbase_amount_commitments(this->m_blocks[1].first.miner_tx, transparent_amount_commitments2);
 
   ASSERT_NO_THROW(this->m_db->add_block(this->m_blocks[0], t_sizes[0], t_sizes[0],  t_diffs[0], t_coins[0], this->m_txs[0], transparent_amount_commitments1));
 

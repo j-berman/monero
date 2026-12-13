@@ -358,3 +358,35 @@ bool parse_hash256(const std::string &str_hash, crypto::hash& hash)
     return true;
   }
 }
+//--------------------------------------------------------------------------------
+bool parse_ki(const std::string &str_ki, cryptonote::key_image_v& ki)
+{
+  if (str_ki.size() != sizeof(crypto::key_image) * 2 && str_ki.size() != sizeof(crypto::key_image_384) * 2)
+  {
+    MERROR("invalid key image format, input size: " << str_ki.size());
+    return false;
+  }
+
+  std::string buf;
+  bool res = epee::string_tools::parse_hexstr_to_binbuff(str_ki, buf);
+  if (!res || (buf.size() != sizeof(crypto::key_image) && buf.size() != sizeof(crypto::key_image_384)))
+  {
+    MERROR("invalid key image format, input size: " << str_ki.size());
+    return false;
+  }
+  else if (buf.size() == sizeof(crypto::key_image))
+  {
+    crypto::key_image key_image_legacy;
+    buf.copy(reinterpret_cast<char *>(&key_image_legacy), sizeof(crypto::key_image));
+    ki = key_image_legacy;
+    return true;
+  }
+  else if (buf.size() == sizeof(crypto::key_image_384))
+  {
+    crypto::key_image_384 key_image_384;
+    buf.copy(reinterpret_cast<char *>(&key_image_384), sizeof(crypto::key_image_384));
+    ki = key_image_384;
+    return true;
+  }
+  return false;
+}

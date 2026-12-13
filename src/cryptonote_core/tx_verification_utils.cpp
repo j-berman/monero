@@ -58,21 +58,22 @@ static bool check_fcmp_pp_expanded_tx(const transaction& tx)
     VER_ASSERT(rv.p.MGs.empty(),          "Non-empty MGs after expanding FCMP tx");
     VER_ASSERT(rv.p.rangeSigs.empty(),    "Non-empty range sigs after expanding FCMP tx");
     VER_ASSERT(rv.p.bulletproofs.empty(), "Non-empty bulletproofs after expanding FCMP tx");
-    VER_ASSERT(rv.pseudoOuts.empty(),     "Non-empty old pseudo outs after expanding FCMP tx");
+    VER_ASSERT(rv.pseudoOuts.empty(),     "Non-empty oldest pseudo outs after expanding FCMP tx");
+    VER_ASSERT(rv.p.pseudoOuts.empty(),   "Non-empty old pseudo outs after expanding FCMP tx");
 
     // Make sure the tree root is set
     VER_ASSERT(rv.p.fcmp_ver_helper_data.tree_root != nullptr, "tree_root is not set");
 
-    // Check pseudoOuts size against transaction inputs
-    const size_t n_inputs = rv.p.pseudoOuts.size();
+    // Check pseudo outs size against transaction inputs
+    const size_t n_inputs = rv.p.fcmp_pp_pseudo_outs.size();
     VER_ASSERT_EQ(n_inputs, tx.vin.size(), "Mismatched pseudo outs to inputs after expanding FCMP tx");
     VER_ASSERT_EQ(n_inputs, rv.p.fcmp_ver_helper_data.key_images.size(), "Mismatched key images to inputs after expanding FCMP tx");
 
     // For each input, check that the key images were copied into the expanded RCT sig correctly
     for (size_t n = 0; n < n_inputs; ++n)
     {
-        const crypto::key_image& nth_vin_image = boost::get<txin_to_key>(tx.vin[n]).k_image;
-        const bool ki_match = 0 == memcmp(&nth_vin_image, &rv.p.fcmp_ver_helper_data.key_images[n], 32);
+        const crypto::key_image_384& nth_vin_image = boost::get<txin_to_fcmp_pp_v1>(tx.vin[n]).k_image;
+        const bool ki_match = 0 == memcmp(&nth_vin_image, &rv.p.fcmp_ver_helper_data.key_images[n], sizeof(crypto::key_image_384));
         VER_ASSERT(ki_match, "Failed to check ringct signatures: mismatched FCMP key image");
     }
 
@@ -275,6 +276,9 @@ static bool is_canonical_bulletproof_plus_layout(const std::vector<rct::Bulletpr
 
 static bool is_canonical_fcmp_plus_plus_layout(const uint64_t reference_block, const uint8_t n_tree_layers, const std::size_t n_inputs, const std::size_t n_outputs, const fcmp_pp::FcmpPpProof &proof)
 {
+    static_assert(MAX_HF_VERSION == 16, "Check range_proof_384 for fcmp++-384");
+    return false;
+
     // Must have non-0 reference block since tree does not have elems at genesis
     if (reference_block == 0)
         return false;
@@ -295,6 +299,12 @@ static bool is_canonical_fcmp_plus_plus_layout(const uint64_t reference_block, c
 
 static bool needs_torsion_check(const cryptonote::transaction &tx)
 {
+    for (const auto &in : tx.vin)
+    {
+        if (in.type() == typeid(txin_to_fcmp_pp_v1))
+            return true;
+    }
+
     for (const auto &out : tx.vout)
     {
         if (cryptonote::output_checked_for_torsion(out.target))
@@ -303,31 +313,15 @@ static bool needs_torsion_check(const cryptonote::transaction &tx)
     return false;
 }
 
-static void collect_transparent_amount_commitments_from_tx(
-    const transaction &tx,
-    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout)
-{
-    // We only need commitments for transparent amounts, which are tx version 1 || coinbase txs
-    if (!has_transparent_amounts(tx))
-        return;
-    for (const auto &tx_out : tx.vout)
-    {
-        const uint64_t amount = tx_out.amount;
-        if (transparent_amount_commitments_inout.find(amount) == transparent_amount_commitments_inout.end())
-            transparent_amount_commitments_inout[amount] = rct::zeroCommitVartime(amount);
-    }
-}
-
 template <class TxForwardIt>
 static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt tx_end,
-        std::unordered_map<uint64_t, rct::key>& transparent_amount_commitments_inout,
         tx_verification_context& tvc,
         std::uint8_t hf_version)
 {
     std::vector<const rct::rctSig*> rvv;
-    std::vector<rct::key> pubkeys_and_commitments;
+    std::vector<crypto::ec_point_384> fcmp_pp_points;
     rvv.reserve(static_cast<size_t>(std::distance(tx_begin, tx_end)));
-    pubkeys_and_commitments.reserve(static_cast<size_t>(std::distance(tx_begin, tx_end)) * 2);
+    fcmp_pp_points.reserve(static_cast<size_t>(std::distance(tx_begin, tx_end)) * 3);
 
     // We assume transactions have an unmixable ring since it's more permissive. The version is
     // checked again in Blockchain::check_tx_inputs() with `has_unmixable_ring` actually resolved.
@@ -370,18 +364,17 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
             return false;
 
         // Rule 6
-        if (!Blockchain::check_tx_outputs(tx, tvc, hf_version) || tvc.m_verifivation_failed)
+        if (!Blockchain::check_non_coinbase_tx_outputs(tx, tvc, hf_version) || tvc.m_verifivation_failed)
             return false;
 
         // We only want to check RingCT semantics if this is actually a RingCT transaction
         if (tx.version >= 2)
             rvv.push_back(&tx.rct_signatures);
 
-        // Collect pubkeys and commitments for torsion check
+        // Collect FCMP++ points for torsion check
         if (needs_torsion_check(tx))
         {
-            collect_transparent_amount_commitments_from_tx(tx, transparent_amount_commitments_inout);
-            if (!collect_pubkeys_and_commitments(tx, transparent_amount_commitments_inout, pubkeys_and_commitments))
+            if (!collect_fcmp_pp_points(tx, {}/*shouldn't have any transparent amount commitments*/, fcmp_pp_points))
             {
                 tvc.m_verifivation_failed = true;
                 return false;
@@ -409,7 +402,7 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
 
     // Rule 8
     // Note: technically this could be threaded with ver_mixed_rct_semantics
-    if (!rct::verPointsForTorsion(pubkeys_and_commitments))
+    if (!rct::verPointsForTorsion(fcmp_pp_points))
     {
         tvc.m_verifivation_failed = true;
         tvc.m_invalid_output = true;
@@ -420,7 +413,7 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
 }
 
 static bool collect_fcmp_pp_tx_verify_input(cryptonote::transaction &tx,
-    const std::pair<crypto::ec_point, uint8_t> &tree_root_for_block_index,
+    const std::pair<crypto::ec_point_384, uint8_t> &tree_root_for_block_index,
     fcmp_pp::TreeRootShared &decompressed_tree_root_for_block_index_inout,
     fcmp_pp::FcmpPpVerifyInput &fcmp_pp_verify_input_out)
 {
@@ -436,7 +429,7 @@ static bool collect_fcmp_pp_tx_verify_input(cryptonote::transaction &tx,
 
     VER_ASSERT(n_tree_layers == tree_root_for_block_index.second, "Unexpected tx n tree layers");
 
-    const crypto::ec_point &tree_root = tree_root_for_block_index.first;
+    const crypto::ec_point_384 &tree_root = tree_root_for_block_index.first;
 
     // De-compress the tree root
     if (!decompressed_tree_root_for_block_index_inout)
@@ -454,19 +447,12 @@ static bool collect_fcmp_pp_tx_verify_input(cryptonote::transaction &tx,
     const auto &rv = tx.rct_signatures;
     const rct::key signable_tx_hash = rct::get_pre_mlsag_hash(rv, hw::get_device("default"));
 
-    // Type conversion on pseudo outs
-    const auto &pseudoOuts = rv.p.pseudoOuts;
-    std::vector<crypto::ec_point> pseudo_outs;
-    pseudo_outs.reserve(pseudoOuts.size());
-    for (const auto &po : pseudoOuts)
-        pseudo_outs.emplace_back(rct::rct2pt(po));
-
     fcmp_pp_verify_input_out = fcmp_pp::fcmp_pp_verify_input_new(
             rct::rct2hash(signable_tx_hash),
             rv.p.fcmp_pp,
             n_tree_layers,
             rv.p.fcmp_ver_helper_data.tree_root,
-            pseudo_outs,
+            rv.p.fcmp_pp_pseudo_outs,
             rv.p.fcmp_ver_helper_data.key_images
         );
     VER_ASSERT(fcmp_pp_verify_input_out != nullptr, "Failed to construct FCMP++ verify input");
@@ -478,44 +464,55 @@ static bool collect_fcmp_pp_tx_verify_input(cryptonote::transaction &tx,
 namespace cryptonote
 {
 
-bool collect_pubkeys_and_commitments(const transaction& tx,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    std::vector<rct::key> &pubkeys_and_commitments_inout)
+bool collect_fcmp_pp_points(const transaction& tx,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<crypto::ec_point_384> &fcmp_pp_points_inout)
 {
+    if (!has_fcmp_pp_outputs(tx))
+        return true;
+
+    // 1. Collect output pubkey and commitment
     for (std::size_t i = 0; i < tx.vout.size(); ++i)
     {
-        crypto::public_key output_pubkey;
-        if (!cryptonote::get_output_public_key(tx.vout[i], output_pubkey))
-            return false;
-        rct::key pubkey = rct::pk2rct(output_pubkey);
+        const crypto::ec_point_384 &ouput_pubkey = cryptonote::output_pubkey_384_cref(tx.vout[i].target);
 
-        rct::key commitment;
-        if (!cryptonote::get_commitment(tx, i, transparent_amount_commitments, commitment))
+        crypto::ec_point_384 commitment;
+        if (!cryptonote::get_fcmp_pp_commitment(tx, i, transparent_amount_commitments, commitment))
             return false;
 
-        pubkeys_and_commitments_inout.emplace_back(pubkey);
-        pubkeys_and_commitments_inout.emplace_back(commitment);
+        fcmp_pp_points_inout.emplace_back(ouput_pubkey);
+        fcmp_pp_points_inout.emplace_back(commitment);
+    }
+
+    // 2. Coinbase txs don't have key images to collect
+    if (tx.is_coinbase())
+        return true;
+
+    // 3. Collect key images
+    for (std::size_t i = 0; i < tx.vin.size(); ++i)
+    {
+        const crypto::key_image_384 &key_image = cryptonote::key_image_384_cref(tx.vin[i]);
+        fcmp_pp_points_inout.emplace_back((const crypto::ec_point_384&)key_image);
     }
 
     return true;
 }
 
-void collect_transparent_amount_commitments(
-    const transaction &miner_tx,
-    const std::vector<std::pair<transaction, blobdata>> &tx_pairs,
-    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout)
+void collect_fcmp_pp_coinbase_amount_commitments(
+    const transaction &tx,
+    std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments_inout)
 {
-    collect_transparent_amount_commitments_from_tx(miner_tx, transparent_amount_commitments_inout);
-    for (const auto &tx : tx_pairs)
-        collect_transparent_amount_commitments_from_tx(tx.first, transparent_amount_commitments_inout);
-}
-
-void collect_transparent_amount_commitments(
-    const pool_supplement &ps,
-    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout)
-{
-    for (const auto &tx_pair : ps)
-        collect_transparent_amount_commitments_from_tx(tx_pair.second.first, transparent_amount_commitments_inout);
+    // We only need commitments for transparent amounts, which for FCMP++ should only be coinbase txs
+    CHECK_AND_ASSERT_THROW_MES(tx.is_coinbase(), "Expected to collect FCMP++ commitments from coinbase");
+    for (const auto &tx_out : tx.vout)
+    {
+        if (tx_out.target.type() != typeid(txout_to_fcmp_pp_v1))
+            continue;
+        // const uint64_t amount = tx_out.amount;
+        // if (transparent_amount_commitments_inout.find(amount) == transparent_amount_commitments_inout.end())
+        //     transparent_amount_commitments_inout[amount] = rct::zeroCommitVartime(amount);
+        CHECK_AND_ASSERT_THROW_MES(false, "Update for fcmp++-384 and uncomment above");
+    }
 }
 
 uint64_t get_transaction_weight_limit(const uint8_t hf_version)
@@ -611,7 +608,7 @@ bool ver_input_proofs_rings(transaction& tx, const rct::ctkeyM &dereferenced_mix
 }
 
 bool ver_input_proofs_fcmps(transaction& tx,
-    const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root)
+    const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root)
 {
     // Hello future Monero dev! If you got this assert, read the following carefully:
     //
@@ -660,7 +657,7 @@ crypto::hash make_input_verification_id(const crypto::hash &tx_hash, const rct::
 }
 
 crypto::hash make_input_verification_id(const crypto::hash &tx_hash,
-    const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root)
+    const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root)
 {
     std::stringstream ss;
 
@@ -671,7 +668,7 @@ crypto::hash make_input_verification_id(const crypto::hash &tx_hash,
     ss.write(tx_hash.data, sizeof(crypto::hash));
 
     // Then serialize FCMP tree root
-    ss.write(dereferenced_fcmp_root.first.data, sizeof(crypto::ec_point));
+    ss.write(dereferenced_fcmp_root.first.data, sizeof(crypto::ec_point_384));
 
     // Then serialize n tree layers
     ss << dereferenced_fcmp_root.second;
@@ -684,7 +681,7 @@ crypto::hash make_input_verification_id(const crypto::hash &tx_hash,
 
 crypto::hash make_input_verification_id(const transaction &tx,
     const rct::ctkeyM &dereferenced_mix_ring,
-    const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root)
+    const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root)
 {
     CHECK_AND_ASSERT_THROW_MES(!tx.pruned, "make_input_verification_id: tx is pruned");
     if (rct::is_rct_fcmp(tx.rct_signatures.type))
@@ -741,11 +738,10 @@ bool ver_mixed_rct_semantics(std::vector<const rct::rctSig*> rvv)
             is_batchable_rv = true;
             break;
         case rct::RCTTypeFcmpPlusPlus:
-            if (!is_canonical_bulletproof_plus_layout(rv.p.bulletproofs_plus) ||
-                !is_canonical_fcmp_plus_plus_layout(rv.p.reference_block,
+            if (!is_canonical_fcmp_plus_plus_layout(rv.p.reference_block,
                     rv.p.n_tree_layers,
-                    rv.p.pseudoOuts.size(), // number of tx inputs
-                    rv.outPk.size(),        // number of tx outputs
+                    rv.p.fcmp_pp_pseudo_outs.size(), // number of tx inputs
+                    rv.fcmpPpCommitments.size(),     // number of tx outputs
                     rv.p.fcmp_pp))
             {
                 MERROR("fcmp_plus_plus does not have canonical form");
@@ -777,7 +773,7 @@ bool ver_mixed_rct_semantics(std::vector<const rct::rctSig*> rvv)
 }
 
 bool batch_ver_fcmp_pp_consensus(pool_supplement& ps,
-    const std::unordered_map<uint64_t, std::pair<crypto::ec_point, uint8_t>>& tree_root_by_block_index,
+    const std::unordered_map<uint64_t, std::pair<crypto::ec_point_384, uint8_t>>& tree_root_by_block_index,
     std::unordered_map<crypto::hash, crypto::hash> &valid_input_verification_id_by_txid_out)
 {
     valid_input_verification_id_by_txid_out.clear();
@@ -807,8 +803,10 @@ bool batch_ver_fcmp_pp_consensus(pool_supplement& ps,
         MDEBUG("Preparing FCMP++ tx " << txid << " for batch verification " << "(" << tx.vin.size() << " inputs)");
 
         const uint64_t reference_block = tx.rct_signatures.p.reference_block;
+        const auto &root_pair = tree_root_by_block_index.at(reference_block);
+
         const bool r = collect_fcmp_pp_tx_verify_input(tx,
-            tree_root_by_block_index.at(reference_block),
+            root_pair,
             decompressed_tree_roots_by_block_index[reference_block],
             fcmp_pp_verify_inputs.emplace_back());
 
@@ -817,7 +815,6 @@ bool batch_ver_fcmp_pp_consensus(pool_supplement& ps,
             return false;
         }
 
-        const auto &root_pair = tree_root_by_block_index.at(reference_block);
         input_verification_id_by_txid[txid] = make_input_verification_id(txid, root_pair);
     }
 
@@ -866,13 +863,10 @@ bool ver_fcmp_pp_tx_reference_block_not_too_high(const crypto::hash &tx_hash,
 bool ver_non_input_consensus(const transaction& tx, tx_verification_context& tvc,
     std::uint8_t hf_version)
 {
-    // We defer transparent amount collection until after all tx layout Rules are satisfied.
-    std::unordered_map<uint64_t, rct::key> transparent_amount_commitments;
-    return ver_non_input_consensus_templated(&tx, &tx + 1, transparent_amount_commitments, tvc, hf_version);
+    return ver_non_input_consensus_templated(&tx, &tx + 1, tvc, hf_version);
 }
 
 bool ver_non_input_consensus(pool_supplement& ps,
-    std::unordered_map<uint64_t, rct::key>& transparent_amount_commitments_inout,
     tx_verification_context& tvc,
     const std::uint8_t hf_version)
 {
@@ -886,7 +880,7 @@ bool ver_non_input_consensus(pool_supplement& ps,
     const auto tx_end = boost::make_transform_iterator(ps.txs_by_txid.cend(), it_transform);
 
     // Perform the checks...
-    const bool verified = ver_non_input_consensus_templated(tx_begin, tx_end, transparent_amount_commitments_inout, tvc, hf_version);
+    const bool verified = ver_non_input_consensus_templated(tx_begin, tx_end, tvc, hf_version);
 
     // Cache the hard fork version on success
     if (verified)

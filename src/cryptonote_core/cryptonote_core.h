@@ -514,7 +514,7 @@ namespace cryptonote
       * @copydoc tx_memory_pool::get_pool_for_rpc
       * @note see tx_memory_pool::get_pool_for_rpc
       */
-     bool get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes& key_image_infos) const;
+     bool get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes_t& key_image_infos) const;
 
      /**
       * @copydoc tx_memory_pool::get_transactions_count
@@ -732,29 +732,33 @@ namespace cryptonote
       *
       * @note see Blockchain::have_tx_keyimg_as_spent
       */
-     bool is_key_image_spent(const crypto::key_image& key_im) const;
+     bool is_key_image_spent(const cryptonote::key_image_v& key_im) const;
 
      /**
       * @brief check if multiple key images are spent
       *
       * plural version of is_key_image_spent()
       *
-      * @param key_im list of key images to check
-      * @param spent return-by-reference result for each image checked
+      * @param key_im_legacy list of legacy key images to check
+      * @param key_im_384 list of 384-bit key images to check
+      * @param spent_legacy return-by-reference result for each legacy image checked
+      * @param spent_384 return-by-reference result for each 384-bit image checked
       *
       * @return true
       */
-     bool are_key_images_spent(const std::vector<crypto::key_image>& key_im, std::vector<bool> &spent) const;
+     bool are_key_images_spent(const std::vector<crypto::key_image>& key_im_legacy, const std::vector<crypto::key_image_384>& key_im_384, std::vector<bool> &spent_legacy, std::vector<bool> &spent_384) const;
 
      /**
       * @brief check if multiple key images are spent in the transaction pool
       *
-      * @param key_im list of key images to check
-      * @param spent return-by-reference result for each image checked
+      * @param key_im_legacy list of legacy key images to check
+      * @param key_im_384 list of 384-bit key images to check
+      * @param spent_legacy return-by-reference result for each legacy image checked
+      * @param spent_384 return-by-reference result for each 384-bit image checked
       *
       * @return true
       */
-     bool are_key_images_spent_in_pool(const std::vector<crypto::key_image>& key_im, std::vector<bool> &spent) const;
+     bool are_key_images_spent_in_pool(const std::vector<crypto::key_image>& key_im_legacy, const std::vector<crypto::key_image_384>& key_im_384, std::vector<bool> &spent_legacy, std::vector<bool> &spent_384) const;
 
      /**
       * @brief get the number of blocks to sync in one go

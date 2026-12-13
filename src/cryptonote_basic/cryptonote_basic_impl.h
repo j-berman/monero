@@ -154,3 +154,4 @@ namespace cryptonote {
 }
 
 bool parse_hash256(const std::string &str_hash, crypto::hash& hash);
+bool parse_ki(const std::string &str_ki, cryptonote::key_image_v& ki);

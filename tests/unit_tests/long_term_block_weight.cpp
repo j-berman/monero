@@ -98,7 +98,7 @@ public:
     return top;
   }
   virtual void pop_block(cryptonote::block &, std::vector<cryptonote::transaction> *) override { if (!blocks.empty()) { blocks.pop_back(); } if (!tree_metas.empty()) { tree_metas.pop_back(); } }
-  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point> &tree_edge) override { tree_metas.push_back(tree_meta_t{block_idx, n_leaf_tuples}); };
+  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) override { tree_metas.push_back(tree_meta_t{block_idx, n_leaf_tuples}); };
   virtual uint64_t get_tree_block_idx() const override { return tree_metas.size() ? tree_metas.back().block_idx : 0; };
 
 private:

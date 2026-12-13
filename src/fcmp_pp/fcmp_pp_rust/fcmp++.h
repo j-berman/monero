@@ -40,20 +40,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// https://github.com/monero-oxide/monero-oxide/blob/77788c368145127f2dde2ac3e2ddce919f3ddd01/monero-oxide/ringct/fcmp%2B%2B/src/lib.rs#L188-L189
-#define FCMP_PP_SAL_PROOF_SIZE_V1 (12*32)
-#define FCMP_PP_INPUT_TUPLE_SIZE_V1 (3*32)
+// Old link: https://github.com/monero-oxide/monero-oxide/blob/77788c368145127f2dde2ac3e2ddce919f3ddd01/monero-oxide/ringct/fcmp%2B%2B/src/lib.rs#L188-L189
+// TODO: once FCMP++-384 SAL is implemented, link the updated source here.
+#define FCMP_PP_SAL_PROOF_SIZE_V1 (12*48)
+#define FCMP_PP_INPUT_TUPLE_SIZE_V1 (3*48)
 
 // ----- deps C bindings -----
 
-/// A constant-time implementation of the Ed25519 field.
+/// A constant-time implementation of a 383-bit field.
 /// This type is expected to be opaque to the C/C++ side, meaning only the Rust side should read/write
 /// its internal representation. We're using a modified crypto-bigint crate for this type so that we
 /// can work with points and scalars across the FFI without tons of byte repr conversions.
 struct SeleneScalar {
-  uintptr_t _0[32 / sizeof(uintptr_t)];
+  uintptr_t _0[48 / sizeof(uintptr_t)];
 };
-FFI_STATIC_ASSERT(sizeof(struct SeleneScalar) == 32, "SeleneScalar FFI type unexpected size");
+FFI_STATIC_ASSERT(sizeof(struct SeleneScalar) == 48, "SeleneScalar FFI type unexpected size");
 FFI_STATIC_ASSERT(alignof(struct SeleneScalar) == sizeof(uintptr_t), "SeleneScalar FFI type unexpected alignment");
 
 /// The field novel to Helios/Selene.
@@ -61,9 +62,9 @@ FFI_STATIC_ASSERT(alignof(struct SeleneScalar) == sizeof(uintptr_t), "SeleneScal
 /// its internal representation. We're using a modified crypto-bigint crate for this type so that we
 /// can work with points and scalars across the FFI without tons of byte repr conversions.
 struct HeliosScalar {
-  uintptr_t _0[32 / sizeof(uintptr_t)];
+  uintptr_t _0[48 / sizeof(uintptr_t)];
 };
-FFI_STATIC_ASSERT(sizeof(struct HeliosScalar) == 32, "HeliosScalar FFI type unexpected size");
+FFI_STATIC_ASSERT(sizeof(struct HeliosScalar) == 48, "HeliosScalar FFI type unexpected size");
 FFI_STATIC_ASSERT(alignof(struct HeliosScalar) == sizeof(uintptr_t), "HeliosScalar FFI type unexpected alignment");
 
 struct HeliosPoint {
@@ -71,7 +72,7 @@ struct HeliosPoint {
   struct SeleneScalar y;
   struct SeleneScalar z;
 };
-FFI_STATIC_ASSERT(sizeof(struct HeliosPoint) == 32*3, "HeliosPoint FFI type unexpected size");
+FFI_STATIC_ASSERT(sizeof(struct HeliosPoint) == 48*3, "HeliosPoint FFI type unexpected size");
 FFI_STATIC_ASSERT(alignof(struct HeliosPoint) == sizeof(uintptr_t), "HeliosPoint FFI type unexpected alignment");
 
 struct SelenePoint {
@@ -79,16 +80,16 @@ struct SelenePoint {
   struct HeliosScalar y;
   struct HeliosScalar z;
 };
-FFI_STATIC_ASSERT(sizeof(struct SelenePoint) == 32*3, "SelenePoint FFI type unexpected size");
+FFI_STATIC_ASSERT(sizeof(struct SelenePoint) == 48*3, "SelenePoint FFI type unexpected size");
 FFI_STATIC_ASSERT(alignof(struct SelenePoint) == sizeof(uintptr_t), "SelenePoint FFI type unexpected alignment");
 
 struct OutputTuple
 {
-  uint8_t O[32];
-  uint8_t I[32];
-  uint8_t C[32];
+  uint8_t O[48];
+  uint8_t I[48];
+  uint8_t C[48];
 };
-FFI_STATIC_ASSERT(sizeof(struct OutputTuple) == 32*3, "OutputTuple FFI type unexpected size");
+FFI_STATIC_ASSERT(sizeof(struct OutputTuple) == 48*3, "OutputTuple FFI type unexpected size");
 FFI_STATIC_ASSERT(alignof(struct OutputTuple) == 1, "OutputTuple FFI type unexpected alignment");
 
 struct HeliosScalarSlice

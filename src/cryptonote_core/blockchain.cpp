@@ -97,9 +97,7 @@ static bool ver_fcmp_pp_tx_reference_block(const BlockchainDB *db,
   CHECK_AND_NO_ASSERT_MES_L1(not_too_high, false,
       "tx " << get_transaction_hash(tx) << " included reference block that was too high");
 
-  // Make sure the reference block is from the block immediately before the FCMP++ fork height or higher.
-  // This allows wallets to start constructing FCMP++ txs that can land in the first fork block.
-  const bool not_too_low = (tx.rct_signatures.p.reference_block + 1) >= m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
+  const bool not_too_low = tx.rct_signatures.p.reference_block >= m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
   CHECK_AND_NO_ASSERT_MES_L1(not_too_low, false,
       "tx " << get_transaction_hash(tx) << " included reference block that was too low");
 
@@ -109,9 +107,9 @@ static bool ver_fcmp_pp_tx_reference_block(const BlockchainDB *db,
 static bool get_fcmp_tx_tree_root(const BlockchainDB *db,
   const HardFork *m_hardfork,
   const cryptonote::transaction &tx,
-  std::pair<crypto::ec_point, uint8_t> &tree_root_out)
+  std::pair<crypto::ec_point_384, uint8_t> &tree_root_out)
 {
-  tree_root_out = {crypto::ec_point{}, 0};
+  tree_root_out = {crypto::ec_point_384{}, 0};
   if (!rct::is_rct_fcmp(tx.rct_signatures.type))
     return true;
   CHECK_AND_ASSERT_MES(!tx.pruned, false, "can't verify pruned FCMP txs");
@@ -134,7 +132,7 @@ static bool get_fcmp_tx_tree_root(const BlockchainDB *db,
 static bool set_fcmp_tx_tree_root(const BlockchainDB *db,
   const HardFork *m_hardfork,
   const cryptonote::transaction &tx,
-  std::unordered_map<uint64_t, std::pair<crypto::ec_point, uint8_t>> &tree_root_by_block_idx_inout)
+  std::unordered_map<uint64_t, std::pair<crypto::ec_point_384, uint8_t>> &tree_root_by_block_idx_inout)
 {
   if (!rct::is_rct_fcmp(tx.rct_signatures.type))
     return true;
@@ -159,7 +157,7 @@ static bool set_fcmp_tx_tree_root(const BlockchainDB *db,
   }
 
   // Get ref block's tree root from the db
-  std::pair<crypto::ec_point, uint8_t> tree_root;
+  std::pair<crypto::ec_point_384, uint8_t> tree_root;
   if (!get_fcmp_tx_tree_root(db, m_hardfork, tx, tree_root))
   {
     MERROR_VER("Failed to get referenced tree root");
@@ -179,7 +177,7 @@ static bool batch_verify_fcmp_pp_txs(const BlockchainDB *db,
   valid_input_verification_id_by_txid_out.clear();
 
   // 1. Collect referenced tree roots
-  std::unordered_map<uint64_t, std::pair<crypto::ec_point, uint8_t>> tree_root_by_block_idx;
+  std::unordered_map<uint64_t, std::pair<crypto::ec_point_384, uint8_t>> tree_root_by_block_idx;
   for (const auto &extra_tx : extra_block_txs)
   {
     const cryptonote::transaction &tx = extra_tx.second.first;
@@ -242,7 +240,17 @@ bool Blockchain::have_tx_keyimg_as_spent(const crypto::key_image &key_im) const
   // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1), as
   // well as not accessing class members, even read only (ie, m_invalid_blocks). The caller must
   // lock if it is otherwise needed.
-  return  m_db->has_key_image(key_im);
+  return m_db->has_key_image(key_im);
+}
+//------------------------------------------------------------------
+bool Blockchain::have_tx_keyimg_as_spent(const crypto::key_image_384 &key_im) const
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  // WARNING: this function does not take m_blockchain_lock, and thus should only call read only
+  // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1), as
+  // well as not accessing class members, even read only (ie, m_invalid_blocks). The caller must
+  // lock if it is otherwise needed.
+  return m_db->has_key_image(key_im);
 }
 //------------------------------------------------------------------
 // This function makes sure that each "input" in an input (mixins) exists
@@ -471,6 +479,16 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
   m_hardfork->init();
 
   m_db->set_hard_fork(m_hardfork);
+
+#ifdef ENABLE_FCMP_INTEGRATION
+  {
+    // Check for adequate spacing between HF_VERSION_COINBASE_FCMP_PLUS_PLUS and HF_VERSION_FCMP_PLUS_PLUS.
+    // The tree building code depends on this (handle_fcmp_tree and trim_block).
+    const uint64_t first_expected_last_locked_block = cryptonote::get_coinbase_last_locked_block_index(m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS));
+    bool r = first_expected_last_locked_block == m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
+    CHECK_AND_ASSERT_THROW_MES(r, "BlockchainDB::init: incorrect spacing between HF_VERSION_COINBASE_FCMP_PLUS_PLUS and HF_VERSION_FCMP_PLUS_PLUS");
+  }
+#endif
 
   // if the blockchain is new, add the genesis block
   // this feels kinda kludgy to do it this way, but can be looked at later.
@@ -824,7 +842,7 @@ block Blockchain::pop_block_from_blockchain(bool keep_txs)
       }
       else if (rct::is_rct_fcmp(tx.rct_signatures.type))
       {
-        std::pair<crypto::ec_point, uint8_t> ref_tree_root{};
+        std::pair<crypto::ec_point_384, uint8_t> ref_tree_root{};
         if (get_fcmp_tx_tree_root(m_db, m_hardfork, tx, ref_tree_root))
         {
           valid_input_verification_id = make_input_verification_id(get_transaction_hash(tx), ref_tree_root);
@@ -1516,7 +1534,7 @@ bool Blockchain::prevalidate_miner_transaction(const block& b, uint64_t height, 
 }
 //------------------------------------------------------------------
 // This function validates the miner transaction reward
-bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments)
+bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   //validate reward
@@ -1575,26 +1593,24 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
     base_reward = money_in_use - fee;
   }
 
-  // From FCMP++ fork, we want to guarantee every output that enters the chain is a valid output with no torsion.
-  // Note: we skip the genesis block for tests since it has torsion.
-  if ((m_nettype != FAKECHAIN || get_block_height(b) > 0) &&
-      (version >= HF_VERSION_FCMP_PLUS_PLUS || b.miner_tx.unlock_time >= m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS)))
+  // From HF_VERSION_COINBASE_FCMP_PLUS_PLUS, we want to guarantee every output that enters the chain is a valid output with no torsion.
+  if (version >= HF_VERSION_COINBASE_FCMP_PLUS_PLUS)
   {
     // We start requiring at least 1 coinbase out and valid outs as soon as unlock_time >= FCMP++ height,
     // so that we guarantee every usable tree root is unique, since at least 1 new out will be appended to the tree.
     CHECK_AND_ASSERT_MES(b.miner_tx.vout.size() > 0, false, "miner transaction must have outputs");
 
     // Collect pubkeys and commitments for torsion check
-    std::vector<rct::key> pubkeys_and_commitments;
+    std::vector<crypto::ec_point_384> pubkeys_and_commitments;
     pubkeys_and_commitments.reserve(b.miner_tx.vout.size() * 2);
 
-    if (!cryptonote::collect_pubkeys_and_commitments(b.miner_tx, transparent_amount_commitments, pubkeys_and_commitments))
+    if (!cryptonote::collect_fcmp_pp_points(b.miner_tx, transparent_amount_commitments, pubkeys_and_commitments))
     {
         MERROR_VER("failed to collect pubkeys and commitments from miner tx");
         return false;
     }
     CHECK_AND_ASSERT_MES(pubkeys_and_commitments.size() == (b.miner_tx.vout.size() * 2), false,
-      "missing collected pubkeys and commitments from miner tx");
+      "unexpected n collected pubkeys and commitments from miner tx");
 
     if (!rct::verPointsForTorsion(pubkeys_and_commitments))
     {
@@ -2175,9 +2191,8 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     bei.cumulative_difficulty += current_diff;
 
     // Now that we have the PoW verification out of the way, verify all pool supplement txs
-    std::unordered_map<uint64_t, rct::key> transparent_amount_commitments;
     tx_verification_context tvc{};
-    if (!ver_non_input_consensus(extra_block_txs, transparent_amount_commitments, tvc, hf_version))
+    if (!ver_non_input_consensus(extra_block_txs, tvc, hf_version))
     {
       MERROR_VER("Transaction pool supplement verification failure for alt block " << id);
       bvc.m_verifivation_failed = true;
@@ -3033,72 +3048,6 @@ size_t Blockchain::get_total_transactions() const
   return m_db->get_tx_count();
 }
 //------------------------------------------------------------------
-// This function checks each input in the transaction <tx> to make sure it
-// has not been used already, and adds its key to the container <keys_this_block>.
-//
-// This container should be managed by the code that validates blocks so we don't
-// have to store the used keys in a given block in the permanent storage only to
-// remove them later if the block fails validation.
-bool Blockchain::check_for_double_spend(const transaction& tx, key_images_container& keys_this_block) const
-{
-  LOG_PRINT_L3("Blockchain::" << __func__);
-  CRITICAL_REGION_LOCAL(m_blockchain_lock);
-  struct add_transaction_input_visitor: public boost::static_visitor<bool>
-  {
-    key_images_container& m_spent_keys;
-    BlockchainDB* m_db;
-    add_transaction_input_visitor(key_images_container& spent_keys, BlockchainDB* db) :
-      m_spent_keys(spent_keys), m_db(db)
-    {
-    }
-    bool operator()(const txin_to_key& in) const
-    {
-      const crypto::key_image& ki = in.k_image;
-
-      // attempt to insert the newly-spent key into the container of
-      // keys spent this block.  If this fails, the key was spent already
-      // in this block, return false to flag that a double spend was detected.
-      //
-      // if the insert into the block-wide spent keys container succeeds,
-      // check the blockchain-wide spent keys container and make sure the
-      // key wasn't used in another block already.
-      auto r = m_spent_keys.insert(ki);
-      if(!r.second || m_db->has_key_image(ki))
-      {
-        //double spend detected
-        return false;
-      }
-
-      // if no double-spend detected, return true
-      return true;
-    }
-
-    bool operator()(const txin_gen& tx) const
-    {
-      return true;
-    }
-    bool operator()(const txin_to_script& tx) const
-    {
-      return false;
-    }
-    bool operator()(const txin_to_scripthash& tx) const
-    {
-      return false;
-    }
-  };
-
-  for (const txin_v& in : tx.vin)
-  {
-    if(!boost::apply_visitor(add_transaction_input_visitor(keys_this_block, m_db), in))
-    {
-      LOG_ERROR("Double spend detected!");
-      return false;
-    }
-  }
-
-  return true;
-}
-//------------------------------------------------------------------
 bool Blockchain::get_tx_outputs_gindexs(const crypto::hash& tx_id, size_t n_txes, std::vector<std::vector<uint64_t>>& indexs) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
@@ -3184,7 +3133,7 @@ bool Blockchain::check_tx_inputs(transaction& tx,
   return true;
 }
 //------------------------------------------------------------------
-bool Blockchain::check_tx_outputs(const transaction& tx, tx_verification_context &tvc, std::uint8_t hf_version)
+bool Blockchain::check_non_coinbase_tx_outputs(const transaction& tx, tx_verification_context &tvc, std::uint8_t hf_version)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
 
@@ -3325,7 +3274,7 @@ bool Blockchain::check_tx_outputs(const transaction& tx, tx_verification_context
     }
   }
 
-  // from v17, allow FCMP++
+  // from v18, allow FCMP++
   if (hf_version < HF_VERSION_FCMP_PLUS_PLUS) {
     if (tx.version >= 2) {
       const bool is_fcmp_pp = tx.rct_signatures.type == rct::RCTTypeFcmpPlusPlus;
@@ -3338,7 +3287,7 @@ bool Blockchain::check_tx_outputs(const transaction& tx, tx_verification_context
     }
   }
 
-  // from v18, allow only FCMP++
+  // from v19, allow only FCMP++
   if (hf_version > HF_VERSION_FCMP_PLUS_PLUS) {
     const bool is_fcmp_pp = tx.rct_signatures.type == rct::RCTTypeFcmpPlusPlus;
     if (!is_fcmp_pp)
@@ -3364,14 +3313,36 @@ bool Blockchain::have_tx_keyimges_as_spent(const transaction &tx) const
   LOG_PRINT_L3("Blockchain::" << __func__);
   for (const txin_v& in: tx.vin)
   {
-    CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, in_to_key, true);
-    if(have_tx_keyimg_as_spent(in_to_key.k_image))
+    if (in.type() == typeid(txin_to_fcmp_pp_v1))
+    {
+      if (have_tx_keyimg_as_spent(boost::get<txin_to_fcmp_pp_v1>(in).k_image))
+        return true;
+    }
+    else if (in.type() == typeid(txin_to_key))
+    {
+      if (have_tx_keyimg_as_spent(boost::get<txin_to_key>(in).k_image))
+        return true;
+    }
+    else
+    {
+      LOG_ERROR("Blockchain::have_tx_keyimges_as_spent unexpected tx input type");
       return true;
+    }
   }
   return false;
 }
 //------------------------------------------------------------------
 std::vector<bool> Blockchain::have_tx_keyimges_as_spent(const epee::span<const crypto::key_image> key_imgs) const
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  // WARNING: this function does not take m_blockchain_lock, and thus should only call read only
+  // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1), as
+  // well as not accessing class members, even read only (ie, m_invalid_blocks). The caller must
+  // lock if it is otherwise needed.
+  return m_db->has_key_images(key_imgs);
+}
+//------------------------------------------------------------------
+std::vector<bool> Blockchain::have_tx_keyimges_as_spent(const epee::span<const crypto::key_image_384> key_imgs) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   // WARNING: this function does not take m_blockchain_lock, and thus should only call read only
@@ -3473,7 +3444,7 @@ bool Blockchain::expand_transaction_2(transaction &tx, const crypto::hash &tx_pr
       rv.p.fcmp_ver_helper_data.key_images.resize(tx.vin.size());
       for (size_t n = 0; n < tx.vin.size(); ++n)
       {
-        rv.p.fcmp_ver_helper_data.key_images[n] = boost::get<txin_to_key>(tx.vin[n]).k_image;
+        rv.p.fcmp_ver_helper_data.key_images[n] = boost::get<txin_to_fcmp_pp_v1>(tx.vin[n]).k_image;
       }
     }
   }
@@ -3530,15 +3501,11 @@ bool Blockchain::check_tx_inputs(transaction& tx,
   {
     for (const auto& txin : tx.vin)
     {
-      if (txin.type() == typeid(txin_to_key))
+      if (txin.type() != typeid(txin_to_fcmp_pp_v1))
       {
-        const txin_to_key& in_to_key = boost::get<txin_to_key>(txin);
-        if (in_to_key.key_offsets.size() > 0)
-        {
-          MERROR_VER("Tx " << get_transaction_hash(tx) << " has non-empty ring after FCMP++ fork");
-          tvc.m_invalid_input = true;
-          return false;
-        }
+        MERROR_VER("Tx " << get_transaction_hash(tx) << " has unexpected input type after FCMP++ fork");
+        tvc.m_invalid_input = true;
+        return false;
       }
     }
   }
@@ -3640,20 +3607,32 @@ bool Blockchain::check_tx_inputs(transaction& tx,
 
   // from v7, sorted ins
   if (hf_version >= 7) {
+    const crypto::key_image_384 *last_key_image_384 = NULL;
     const crypto::key_image *last_key_image = NULL;
     for (size_t n = 0; n < tx.vin.size(); ++n)
     {
-      const txin_v &txin = tx.vin[n];
-      if (txin.type() == typeid(txin_to_key))
+      const auto check_sorted = [&](auto &last_ki, const auto &this_ki) -> bool
       {
-        const txin_to_key& in_to_key = boost::get<txin_to_key>(txin);
-        if (last_key_image && memcmp(&in_to_key.k_image, last_key_image, sizeof(*last_key_image)) >= 0)
+        if (last_ki && memcmp(&this_ki, last_ki, sizeof(*last_ki)) >= 0)
         {
           MERROR_VER("transaction has unsorted inputs");
           tvc.m_verifivation_failed = true;
           return false;
         }
-        last_key_image = &in_to_key.k_image;
+        last_ki = &this_ki;
+        return true;
+      };
+
+      const txin_v &txin = tx.vin[n];
+      if (txin.type() == typeid(txin_to_fcmp_pp_v1))
+      {
+        if (!check_sorted(last_key_image_384, boost::get<txin_to_fcmp_pp_v1>(txin).k_image))
+          return false;
+      }
+      else if (txin.type() == typeid(txin_to_key))
+      {
+        if (!check_sorted(last_key_image, boost::get<txin_to_key>(txin).k_image))
+          return false;
       }
     }
   }
@@ -3670,6 +3649,24 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     pmax_used_block_height = &max_used_block_height;
   for (const auto& txin : tx.vin)
   {
+    if (rct::is_rct_fcmp(tx.rct_signatures.type))
+    {
+      CHECK_AND_ASSERT_MES(txin.type() == typeid(txin_to_fcmp_pp_v1), false, "expected FCMP++ type id in tx input at Blockchain::check_tx_inputs");
+      const txin_to_fcmp_pp_v1& in_to_fcmp_pp = boost::get<txin_to_fcmp_pp_v1>(txin);
+
+      if(have_tx_keyimg_as_spent(in_to_fcmp_pp.k_image))
+      {
+        MERROR_VER("Key image already spent in blockchain: " << epee::string_tools::pod_to_hex(in_to_fcmp_pp.k_image));
+        tvc.m_double_spend = true;
+        return false;
+      }
+
+      // IMPORTANT: continue so that key image spend check still executes for all key images
+      continue;
+    }
+
+    // The rest of this loop concerns ring signature validation
+
     // make sure output being spent is of type txin_to_key, rather than
     // e.g. txin_gen, which is only used for miner transactions
     CHECK_AND_ASSERT_MES(txin.type() == typeid(txin_to_key), false, "wrong type id in tx input at Blockchain::check_tx_inputs");
@@ -3682,18 +3679,6 @@ bool Blockchain::check_tx_inputs(transaction& tx,
       return false;
     }
 
-    if (rct::is_rct_fcmp(tx.rct_signatures.type))
-    {
-      // All FCMP tx inputs should have 0 amount
-      CHECK_AND_ASSERT_MES(in_to_key.amount == 0, false, "non-0 amount on FCMP tx input in transaction with id " << get_transaction_hash(tx));
-
-      // No need to check ring signature members for FCMP txs
-      CHECK_AND_ASSERT_MES(in_to_key.key_offsets.empty(), false, "non-empty in_to_key.key_offsets in transaction with id " << get_transaction_hash(tx));
-      // IMPORTANT: continue so that key image spend check still executes for all key images
-      continue;
-    }
-
-    // The rest of this function concerns ring signature validation
     if (tx.version == 1)
     {
       // basically, make sure number of inputs == number of signatures
@@ -3721,7 +3706,7 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     sig_index++;
   }
 
-  std::pair<crypto::ec_point, uint8_t> ref_tree_root{};
+  std::pair<crypto::ec_point_384, uint8_t> ref_tree_root{};
   if (rct::is_rct_fcmp(tx.rct_signatures.type))
   {
     if (pmax_used_block_height)
@@ -3738,17 +3723,10 @@ bool Blockchain::check_tx_inputs(transaction& tx,
         false, "Transaction spends at least one output which is too young");
     if (hf_version >= HF_VERSION_FCMP_PLUS_PLUS)
     {
-      // CLSAGs and earlier ring signatures assume a biased hash-to-point is
-      // used for referenced ring members and don't respect the new unbiased
-      // hash-to-point scheme used for Carrot and later outputs. As such, if a
-      // ring signature is allowed to spend a Carrot output, then its key image
-      // will be different than its key image in an FCMP++ tx, allowing it to
-      // be spent twice. So we add this rule: if the next block may contain an
-      // FCMP++ tx, disallow any new ring signature txs which reference an
-      // output on the chain after the first FCMP++ block. This should allow
-      // 1 "hop" of ring signature transactions to clear the mempool during the
-      // grace period, but not more, which should be fine since pre-FCMP++
-      // doesn't support tx chaining. Thanks to xmrack for catching this.
+      // CLSAGs and earlier ring signatures expect legacy output types, and
+      // can't be verified with FCMP++ output types. This is defense in depth.
+      // It shouldn't even be possible to look up FCMP++ outputs in the db the
+      // same way legacy outputs are looked up.
       const uint64_t first_fcmp_height = m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
       CHECK_AND_ASSERT_MES(*pmax_used_block_height < first_fcmp_height,
         false, "Pre-FCMP++ inputs may not spend FCMP++ outputs");
@@ -3989,6 +3967,8 @@ bool Blockchain::check_tx_input(size_t tx_version, const txin_to_key& txin, cons
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
 
+  CHECK_AND_ASSERT_MES(!rct::is_rct_fcmp(rct_signatures.type), false, "check_tx_input: can't verify FCMP++ input");
+
   // ND:
   // 1. Disable locking and make method private.
   //CRITICAL_REGION_LOCAL(m_blockchain_lock);
@@ -4016,7 +3996,7 @@ bool Blockchain::check_tx_input(size_t tx_version, const txin_to_key& txin, cons
       // Only txout_to_key (and since HF_VERSION_VIEW_TAGS, txout_to_tagged_key)
       // outputs are stored in the DB in the first place, done in Blockchain*::add_output.
       // Additional type checks on outputs were also added via cryptonote::check_output_types
-      // and cryptonote::get_output_public_key (see Blockchain::check_tx_outputs).
+      // and cryptonote::get_output_public_key (see Blockchain::check_non_coinbase_tx_outputs).
 
       m_output_keys.push_back(rct::ctkey({rct::pk2rct(pubkey), commitment}));
       return true;
@@ -4335,11 +4315,6 @@ leave:
     goto leave;
   }
 
-  // Start collecting transparent amount commitments. We'll need them to:
-  //  1. Add each v2 coinbase output to the db
-  //  2. Add each output to the curve tree
-  std::unordered_map<uint64_t, rct::key> transparent_amount_commitments;
-
   // verify all non-input consensus rules for txs inside the pool supplement (if not inside checkpoint zone)
 #if defined(PER_BLOCK_CHECKPOINT)
   if (!fast_check)
@@ -4347,7 +4322,7 @@ leave:
   {
     tx_verification_context tvc{};
     // If fail non-input consensus rule checking...
-    if (!ver_non_input_consensus(extra_block_txs, transparent_amount_commitments, tvc, hf_version))
+    if (!ver_non_input_consensus(extra_block_txs, tvc, hf_version))
     {
       MERROR_VER("Pool supplement provided for block with id: " << id << " failed to pass validation");
       bvc.m_verifivation_failed = true;
@@ -4500,13 +4475,6 @@ leave:
     //        Validation is the purview of the Blockchain class
     //        - TW
     //
-    // ND: this is not needed, db->add_block() checks for duplicate k_images and fails accordingly.
-    // if (!check_for_double_spend(tx, keys))
-    // {
-    //     LOG_PRINT_L0("Double spend detected in transaction (id: " << tx_id);
-    //     bvc.m_verifivation_failed = true;
-    //     break;
-    // }
 
     TIME_MEASURE_FINISH(dd);
     t_dblspnd += dd;
@@ -4568,8 +4536,9 @@ leave:
 
   TIME_MEASURE_START(tac);
 
-  // Collect all remaining transparent amount commitments
-  collect_transparent_amount_commitments(bl.miner_tx, txs, transparent_amount_commitments);
+  // Collect miner amount commitments
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments;
+  collect_fcmp_pp_coinbase_amount_commitments(bl.miner_tx, transparent_amount_commitments);
 
   TIME_MEASURE_FINISH(tac);
 
@@ -5432,6 +5401,8 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
       // initialize amount buckets for tx.vin(s)
       for (const auto &txin : tx.vin)
       {
+        if (txin.type() != typeid(txin_to_key))
+          continue;
         const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
 
         // check for duplicate
@@ -5446,6 +5417,8 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
       // add new absolute_offsets to offset_map
       for (const auto &txin : tx.vin)
       {
+        if (txin.type() != typeid(txin_to_key))
+          continue;
         const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
         // no need to check for duplicate here.
         auto absolute_offsets = relative_output_offsets_to_absolute(in_to_key.key_offsets);
@@ -5532,6 +5505,8 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
 
       for (const auto &txin : tx.vin)
       {
+        if (txin.type() != typeid(txin_to_key))
+          continue;
         const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
         auto needed_offsets = relative_output_offsets_to_absolute(in_to_key.key_offsets);
 
@@ -5887,11 +5862,6 @@ void Blockchain::lock()
 void Blockchain::unlock()
 {
   m_blockchain_lock.unlock();
-}
-
-bool Blockchain::for_all_key_images(std::function<bool(const crypto::key_image&)> f) const
-{
-  return m_db->for_all_key_images(f);
 }
 
 bool Blockchain::for_blocks_range(const uint64_t& h1, const uint64_t& h2, std::function<bool(uint64_t, const crypto::hash&, const block&)> f) const

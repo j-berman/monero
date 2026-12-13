@@ -49,9 +49,9 @@ struct SerializableFcmpPpVerify final
   crypto::hash signable_tx_hash;
   uint8_t n_layers;
   fcmp_pp::FcmpPpProof fcmp_pp_proof;
-  crypto::ec_point tree_root;
-  std::vector<crypto::ec_point> pseudo_outs;
-  std::vector<crypto::key_image> key_images;
+  crypto::ec_point_384 tree_root;
+  std::vector<crypto::ec_point_384> pseudo_outs;
+  std::vector<crypto::key_image_384> key_images;
 
   BEGIN_SERIALIZE_OBJECT()
     FIELD(signable_tx_hash)
@@ -72,9 +72,9 @@ namespace tests_common
     const crypto::hash &signable_tx_hash,
     const fcmp_pp::FcmpPpProof &fcmp_pp_proof,
     const uint8_t n_layers,
-    const crypto::ec_point &tree_root_bytes,
-    const std::vector<crypto::ec_point> &pseudo_outs,
-    const std::vector<crypto::key_image> &key_images)
+    const crypto::ec_point_384 &tree_root_bytes,
+    const std::vector<crypto::ec_point_384> &pseudo_outs,
+    const std::vector<crypto::key_image_384> &key_images)
   {
     CHECK_AND_ASSERT_MES(pseudo_outs.size() == n_inputs, false, "Unexpected size pseudo outs");
     CHECK_AND_ASSERT_MES(key_images.size() == n_inputs, false, "Unexpected size key_images");
@@ -112,8 +112,8 @@ namespace tests_common
     fcmp_pp::FcmpPpProof &fcmp_pp_proof,
     uint8_t &n_layers,
     fcmp_pp::TreeRootShared &tree_root,
-    std::vector<crypto::ec_point> &pseudo_outs,
-    std::vector<crypto::key_image> &key_images)
+    std::vector<crypto::ec_point_384> &pseudo_outs,
+    std::vector<crypto::key_image_384> &key_images)
   {
     const std::string filename = get_fcmp_pp_filename(n_inputs);
     std::ifstream file(filename, std::ios::binary);
@@ -137,7 +137,7 @@ namespace tests_common
     CHECK_AND_ASSERT_MES(fcmp_pp_proof.size() == proof_len, false, "Unexpected FCMP++ proof size");
 
     const auto curve_trees = fcmp_pp::curve_trees::curve_trees_v1();
-    const crypto::ec_point tree_root_bytes = serializable_fcmp_pp_verify.tree_root;
+    const crypto::ec_point_384 tree_root_bytes = serializable_fcmp_pp_verify.tree_root;
     tree_root = curve_trees->get_tree_root_from_bytes(n_layers, tree_root_bytes);
     CHECK_AND_ASSERT_MES(tree_root != nullptr, false, "Failed to get tree root from bytes");
 

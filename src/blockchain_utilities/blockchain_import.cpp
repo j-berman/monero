@@ -489,8 +489,8 @@ int import_from_file(cryptonote::core& core, const std::string& import_file_path
           cumulative_difficulty = bp.cumulative_difficulty;
           coins_generated = bp.coins_generated;
 
-          std::unordered_map<uint64_t, rct::key> transparent_amount_commitments;
-          collect_transparent_amount_commitments(b.miner_tx, txs, transparent_amount_commitments);
+          std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments;
+          collect_fcmp_pp_coinbase_amount_commitments(b.miner_tx, transparent_amount_commitments);
 
           try
           {

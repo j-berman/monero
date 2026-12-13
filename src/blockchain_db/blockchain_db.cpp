@@ -173,7 +173,7 @@ void BlockchainDB::init_options(boost::program_options::options_description& des
   command_line::add_arg(desc, arg_db_salvage);
 }
 
-void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments, const crypto::hash* tx_hash_ptr, const crypto::hash* tx_prunable_hash_ptr)
+void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const crypto::hash* tx_hash_ptr, const crypto::hash* tx_prunable_hash_ptr)
 {
   bool miner_tx = false;
   crypto::hash tx_hash, tx_prunable_hash;
@@ -198,9 +198,13 @@ void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const transacti
 
   for (const txin_v& tx_input : tx.vin)
   {
-    if (tx_input.type() == typeid(txin_to_key))
+    if (tx_input.type() == typeid(txin_to_fcmp_pp_v1))
     {
-      add_spent_key(boost::get<txin_to_key>(tx_input).k_image);
+      add_spent_key(key_image_384_cref(tx_input));
+    }
+    else if (tx_input.type() == typeid(txin_to_key))
+    {
+      add_spent_key(key_image_legacy_cref(tx_input));
     }
     else if (tx_input.type() == typeid(txin_gen))
     {
@@ -216,6 +220,13 @@ void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const transacti
 
   uint64_t tx_id = add_transaction_data(blk_hash, tx, blob, tx_hash, tx_prunable_hash);
 
+  if (has_fcmp_pp_outputs(tx))
+  {
+    // For FCMP++ txs, don't need pubkeys and commitments stored separately, nor outputs indexed by amount.
+    // All tree handling code adds tx output data needed.
+    return;
+  }
+
   std::vector<uint64_t> amount_output_indices(tx.vout.size());
 
   // iterate tx.vout using indices instead of C++11 foreach syntax because
@@ -227,16 +238,14 @@ void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const transacti
     if (miner_tx && tx.version == 2)
     {
       cryptonote::tx_out vout = tx.vout[i];
-      const auto commitment_it = transparent_amount_commitments.find(vout.amount);
-      if (commitment_it == transparent_amount_commitments.end())
-        throw std::runtime_error("Failed to get miner tx commitment, aborting");
+      rct::key commitment = rct::zeroCommitVartime(vout.amount);
       vout.amount = 0;
-      amount_output_indices[i] = add_output(tx_hash, vout, i, tx.unlock_time,
-        &commitment_it->second);
+      amount_output_indices[i] = add_legacy_output(tx_hash, vout, i, tx.unlock_time,
+        &commitment);
     }
     else
     {
-      amount_output_indices[i] = add_output(tx_hash, tx.vout[i], i, tx.unlock_time,
+      amount_output_indices[i] = add_legacy_output(tx_hash, tx.vout[i], i, tx.unlock_time,
         tx.version > 1 ? &tx.rct_signatures.outPk[i].mask : NULL);
     }
   }
@@ -249,7 +258,7 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
                                 , const difficulty_type& cumulative_difficulty
                                 , const uint64_t& coins_generated
                                 , const std::vector<std::pair<transaction, blobdata>>& txs
-                                , const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments
+                                , const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments
                                 )
 {
   const block &blk = blck.first;
@@ -264,7 +273,6 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
   time_blk_hash += time1;
 
   const uint64_t blk_idx = height();
-  const uint64_t first_unified_id = total_outputs(); // Call this before adding this block's outputs
 
   // call out to add the transactions
 
@@ -272,17 +280,19 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
 
   uint64_t num_rct_outs = 0;
   blobdata miner_bd = tx_to_blob(blk.miner_tx);
-  add_transaction(blk_hash, blk.miner_tx, epee::strspan<std::uint8_t>(miner_bd), transparent_amount_commitments);
-  if (blk.miner_tx.version == 2)
+  add_transaction(blk_hash, blk.miner_tx, epee::strspan<std::uint8_t>(miner_bd));
+  if (blk.miner_tx.version == 2 && !has_fcmp_pp_outputs(blk.miner_tx))
     num_rct_outs += blk.miner_tx.vout.size();
   int tx_i = 0;
   crypto::hash tx_hash = crypto::null_hash;
   for (const std::pair<transaction, blobdata>& tx : txs)
   {
     tx_hash = blk.tx_hashes[tx_i];
-    add_transaction(blk_hash, tx.first, epee::strspan<std::uint8_t>(tx.second), transparent_amount_commitments, &tx_hash);
+    add_transaction(blk_hash, tx.first, epee::strspan<std::uint8_t>(tx.second), &tx_hash);
     for (const auto &vout: tx.first.vout)
     {
+      if (has_fcmp_pp_outputs(tx.first))
+        break;
       if (vout.amount == 0)
         ++num_rct_outs;
     }
@@ -300,7 +310,7 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
 #ifdef ENABLE_FCMP_INTEGRATION
   // call out to handle growing the FCMP tree
   time1 = epee::misc_utils::get_tick_count();
-  handle_fcmp_tree(blk_idx, first_unified_id, blk.miner_tx, txs, transparent_amount_commitments);
+  handle_fcmp_tree(blk_idx, blk.miner_tx, txs, transparent_amount_commitments);
   TIME_MEASURE_FINISH(time1);
   time_grow_tree += time1;
 #endif
@@ -313,40 +323,28 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
 }
 
 void BlockchainDB::handle_fcmp_tree(const uint64_t block_idx,
-  const uint64_t first_unified_id,
   const transaction &miner_tx,
   const std::vector<std::pair<transaction, blobdata>> &txs,
-  const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments)
+  const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments)
 {
-  // Collect outs by last locked block to add to the db
-  OutsByLastLockedBlockMeta new_locked_outs = cryptonote::get_outs_by_last_locked_block(
-      miner_tx,
-      txs,
-      transparent_amount_commitments,
-      first_unified_id,
-      block_idx
-    );
+  // Start preparing the tree at the FCMP++ prep height. In Blockchain::init, we require that the height of
+  // HF_VERSION_FCMP_PLUS_PLUS be the last locked block of the first block of HF_VERSION_COINBASE_FCMP_PLUS_PLUS.
+  // This ensures that once we start growing the tree at HF_VERSION_FCMP_PLUS_PLUS, the coinbase outputs from
+  // HF_VERSION_COINBASE_FCMP_PLUS_PLUS will enter the tree, guaranteeing non-unique tree roots for every block.
+  if (block_idx < m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS))
+    return;
 
-  // Get the outputs with default last locked block
-  const uint64_t default_last_locked_block = cryptonote::get_default_last_locked_block_index(block_idx);
-  auto new_default_locked_outs_it = new_locked_outs.outs_by_last_locked_block.find(default_last_locked_block);
-  const auto new_default_locked_outs = new_default_locked_outs_it != new_locked_outs.outs_by_last_locked_block.end()
-    ? std::move(new_default_locked_outs_it->second)
-    : std::vector<fcmp_pp::UnifiedOutput>{};
+  std::vector<fcmp_pp::FcmpPpOutput> coinbase_outs;
+  std::vector<fcmp_pp::FcmpPpOutput> default_outs;
+  CHECK_AND_ASSERT_THROW_MES(cryptonote::fcmp_pp_outputs(miner_tx, txs, transparent_amount_commitments,
+      coinbase_outs, default_outs), "handle_fcmp_tree: failed to set FCMP++ outputs");
 
-  // Insert the new locked outputs into the db, excluding outputs created in
-  // this block with default last locked block. Outputs with default last locked
-  // block will be added to the tree immediately below. Outputs with last
-  // locked block higher than the default will be added to the locked outputs
-  // tables, staged for insertion to the tree later.
-  new_locked_outs.outs_by_last_locked_block.erase(default_last_locked_block);
-
-  for (const auto& outs_entry : new_locked_outs.outs_by_last_locked_block)
-  {
-    CHECK_AND_ASSERT_THROW_MES(outs_entry.first > default_last_locked_block,
-      "Outputs unlock below the default unlock block.");
-  }
-  this->add_locked_outs(new_locked_outs.outs_by_last_locked_block, new_locked_outs.timelocked_outputs);
+  // Insert the new locked coinbase outputs to the db. Outputs with default last
+  // locked block will be added to the tree immediately below. Since coinbase
+  // outputs have locked block higher than the default, they will be added to
+  // the locked outputs tables, staged for insertion to the tree later.
+  const uint64_t coinbase_last_locked_block = cryptonote::get_last_locked_block_index_for_tree(true/*is_coinbase*/, miner_tx.unlock_time, block_idx);
+  this->add_locked_coinbase_outs(coinbase_last_locked_block, coinbase_outs);
 
   // Assume we just added block n. The soonest that outputs from block n can be
   // included in the chain is in block n + CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE. So
@@ -364,59 +362,51 @@ void BlockchainDB::handle_fcmp_tree(const uint64_t block_idx,
   // To be clear, block header n+1 includes the tree root usable to spend
   // outputs with last locked block n + CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE - 1.
   static_assert(CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE > 0, "Expect a non-0 spendable age");
-  this->advance_tree(block_idx, new_default_locked_outs);
+  const uint64_t tree_block_idx = cryptonote::get_default_last_locked_block_index(block_idx);
+  this->advance_tree(tree_block_idx, default_outs);
 }
 
-void BlockchainDB::advance_tree(const uint64_t blk_idx, const std::vector<fcmp_pp::UnifiedOutput> &known_new_outputs)
+void BlockchainDB::advance_tree(const uint64_t tree_blk_idx, const std::vector<fcmp_pp::FcmpPpOutput> &known_new_outputs)
 {
   LOG_PRINT_L3("BlockchainDB::" << __func__);
 
-  // Get the earliest possible last locked block of outputs created in blk_idx
-  const uint64_t earliest_last_locked_block = cryptonote::get_default_last_locked_block_index(blk_idx);
+  // Don't advance the tree until all the FCMP++ coinbase are staged
+  if (tree_blk_idx < m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS))
+    return;
 
-  // If we're advancing the genesis block, make sure to initialize the tree
-  if (blk_idx == 0)
-  {
-    // Expected: tree meta table is currently empty
+  // Get the coinbase outs with this last locked block
+  auto unlocked_outputs = this->get_coinbase_outs_at_last_locked_block_idx(tree_blk_idx);
 
-    // We grow the first blocks with empty outputs, since no outputs in this range should be spendable yet
-    for (uint64_t new_blk_idx = blk_idx; new_blk_idx < earliest_last_locked_block; ++new_blk_idx)
-    {
-      this->grow_tree(new_blk_idx, {});
-    }
-  }
-  // Expected: earliest_last_locked_block == last block idx + 1 in tree meta
-
-  // Now we can advance the tree 1 block
-  auto unlocked_outputs = this->get_outs_at_last_locked_block_idx(earliest_last_locked_block);
-
-  // Include known new outputs if provided
+  // Include known new outputs if provided (should be the default spendable FCMP++ outputs from the block)
   unlocked_outputs.insert(unlocked_outputs.end(), known_new_outputs.begin(), known_new_outputs.end());
 
-  // Grow the tree with outputs that are spendable once the earliest_last_locked_block is in the chain
-  this->grow_tree(earliest_last_locked_block, std::move(unlocked_outputs));
+  // Grow the tree with outputs that are spendable once the tree_blk_idx is in the chain
+  this->grow_tree(tree_blk_idx, std::move(unlocked_outputs));
 
-  // Now that we've used the unlocked leaves to grow the tree, we delete them from the locked outputs table
-  this->del_locked_outs_at_block_idx(earliest_last_locked_block);
+  // Now that we've used the unlocked coinbase outs to grow the tree, we delete them from the locked outputs table
+  this->del_locked_coinbase_outs_at_block_idx(tree_blk_idx);
 }
 
-void BlockchainDB::grow_tree(const uint64_t blk_idx, std::vector<fcmp_pp::UnifiedOutput> &&new_outputs)
+void BlockchainDB::grow_tree(const uint64_t tree_blk_idx, std::vector<fcmp_pp::FcmpPpOutput> &&new_outputs)
 {
   LOG_PRINT_L3("BlockchainDB::" << __func__);
 
-  MDEBUG("Growing tree usable once block " << blk_idx << " is in the chain");
+  MDEBUG("Growing tree usable once block " << tree_blk_idx << " is in the chain");
 
   // Get the number of leaf tuples that exist in the current tree
   const uint64_t old_n_leaf_tuples = this->get_n_leaf_tuples();
 
-  if (blk_idx == 0)
-    CHECK_AND_ASSERT_THROW_MES(old_n_leaf_tuples == 0, "Tree is not empty at blk idx 0");
+  // Get the first block we start preparing the tree
+  const uint64_t first_tree_block = m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
+
+  if (tree_blk_idx <= first_tree_block)
+    CHECK_AND_ASSERT_THROW_MES(old_n_leaf_tuples == 0, "Tree is not empty at first tree block");
 
   // Get the prev block's tree edge (i.e. the current tree edge before growing)
-  std::vector<crypto::ec_point> prev_tree_edge;
-  if (blk_idx > 0)
+  std::vector<crypto::ec_point_384> prev_tree_edge;
+  if (tree_blk_idx > first_tree_block)
   {
-    const uint64_t prev_blk_idx = blk_idx - 1;
+    const uint64_t prev_blk_idx = tree_blk_idx - 1;
 
     // Make sure tree tip lines up to expected block
     const uint64_t tree_block_idx = this->get_tree_block_idx();
@@ -428,7 +418,7 @@ void BlockchainDB::grow_tree(const uint64_t blk_idx, std::vector<fcmp_pp::Unifie
   }
 
   // We re-save the prev tree edge at this next block if the tree doesn't grow
-  const auto save_prev_tree_edge = [&, this]() { this->save_tree_meta(blk_idx, old_n_leaf_tuples, prev_tree_edge); };
+  const auto save_prev_tree_edge = [&, this]() { this->save_tree_meta(tree_blk_idx, old_n_leaf_tuples, prev_tree_edge); };
   if (new_outputs.empty())
   {
     save_prev_tree_edge();
@@ -450,7 +440,7 @@ void BlockchainDB::grow_tree(const uint64_t blk_idx, std::vector<fcmp_pp::Unifie
   const auto tree_edge = this->grow_with_tree_extension(compressed_tree_extension);
 
   const uint64_t new_n_leaf_tuples = compressed_tree_extension.leaves.tuples.size() + old_n_leaf_tuples;
-  this->save_tree_meta(blk_idx, new_n_leaf_tuples, tree_edge);
+  this->save_tree_meta(tree_blk_idx, new_n_leaf_tuples, tree_edge);
 }
 
 void BlockchainDB::trim_block()
@@ -463,13 +453,25 @@ void BlockchainDB::trim_block()
 
   const uint64_t removing_block_idx = n_blocks - 1;
 
-  // Get the earliest possible last locked block of outputs created in removing_block_idx
-  const uint64_t default_last_locked_block = cryptonote::get_default_last_locked_block_index(removing_block_idx);
-  const uint64_t tree_block_idx = this->get_tree_block_idx();
+  // Tree building started at HF_VERSION_COINBASE_FCMP_PLUS_PLUS, don't need to keep going if we're below it 
+  if (removing_block_idx < m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS))
+    return;
 
+  // Remove the coinbase outputs that this block added to the locked outputs table when it was added to the db.
+  const uint64_t coinbase_last_locked_block = cryptonote::get_coinbase_last_locked_block_index(removing_block_idx);
+  this->del_locked_coinbase_outs_at_block_idx(coinbase_last_locked_block);
+
+  const uint64_t tree_block_idx = cryptonote::get_default_last_locked_block_index(removing_block_idx);
+
+  // The tree didn't start growing until HF_VERSION_FCMP_PLUS_PLUS
+  const uint64_t first_tree_block = m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
+  if (tree_block_idx < first_tree_block)
+    return;
+
+  const uint64_t expected_tree_block_idx = this->get_tree_block_idx();
+  CHECK_AND_ASSERT_THROW_MES(tree_block_idx == expected_tree_block_idx,
+    "Unexpected tree block idx mismatch (" + std::to_string(tree_block_idx) + " vs " + std::to_string(expected_tree_block_idx) + ")");
   CHECK_AND_ASSERT_THROW_MES(tree_block_idx > 0, "tree block idx must be >0");
-  CHECK_AND_ASSERT_THROW_MES(tree_block_idx == default_last_locked_block,
-    "Unexpected tree block idx mismatch (" + std::to_string(tree_block_idx) + " vs " + std::to_string(default_last_locked_block) + ")");
 
   const uint64_t prev_tree_block_idx = tree_block_idx - 1;
 
@@ -477,7 +479,9 @@ void BlockchainDB::trim_block()
 
   // Read n leaf tuples from the prev tree block to see how how many leaves
   // should remain in the tree after trimming a block from the tree.
-  const uint64_t new_n_leaf_tuples = this->get_block_n_leaf_tuples(prev_tree_block_idx);
+  const uint64_t new_n_leaf_tuples = prev_tree_block_idx < first_tree_block
+    ? 0
+    : this->get_block_n_leaf_tuples(prev_tree_block_idx);
 
   // Trim the tree to the new n leaf tuples
   this->trim_tree(new_n_leaf_tuples, tree_block_idx);
@@ -485,16 +489,10 @@ void BlockchainDB::trim_block()
   // Remove block from tree meta
   this->del_tree_meta(tree_block_idx);
 
-  // If we're removing the genesis block, we need to reverse the blocks with no spendable outputs initially added
-  // in advance_tree.
-  // Since we know they're all empty, we can just delete the tree meta.
-  if (removing_block_idx == 0)
-  {
-    for (uint64_t rm_blk_idx = 0; rm_blk_idx < default_last_locked_block; ++rm_blk_idx)
-    {
-      this->del_tree_meta(rm_blk_idx);
-    }
-  }
+  // Coinbase outputs were trimmed from the tree. We want to add them back to the locked outputs table here.
+  const uint64_t coinbase_block_trimmed = cryptonote::reverse_coinbase_last_locked_block_index(tree_block_idx);
+  const auto readd_coinbase_outs = this->get_fcmp_pp_coinbase_outs(coinbase_block_trimmed);
+  this->add_locked_coinbase_outs(tree_block_idx, readd_coinbase_outs);
 }
 
 void BlockchainDB::trim_tree(const uint64_t new_n_leaf_tuples, const uint64_t trim_block_idx)
@@ -557,9 +555,13 @@ void BlockchainDB::remove_transaction(const crypto::hash& tx_hash)
 
   for (const txin_v& tx_input : tx.vin)
   {
-    if (tx_input.type() == typeid(txin_to_key))
+    if (tx_input.type() == typeid(txin_to_fcmp_pp_v1))
     {
-      remove_spent_key(boost::get<txin_to_key>(tx_input).k_image);
+      remove_spent_key(key_image_384_cref(tx_input));
+    }
+    else if (tx_input.type() == typeid(txin_to_key))
+    {
+      remove_spent_key(key_image_legacy_cref(tx_input));
     }
   }
 
@@ -623,17 +625,6 @@ transaction BlockchainDB::get_pruned_tx(const crypto::hash& h) const
   if (!get_pruned_tx(h, tx))
     throw TX_DNE(std::string("pruned tx with hash ").append(epee::string_tools::pod_to_hex(h)).append(" not found in db").c_str());
   return tx;
-}
-
-std::vector<bool> BlockchainDB::has_key_images(const epee::span<const crypto::key_image> img) const
-{
-  std::vector<bool> spent(img.size(), true);
-  for (std::size_t i = 0; i < img.size(); ++i)
-  {
-    const crypto::key_image &ki = img[i];
-    spent[i] = this->has_key_image(ki);
-  }
-  return spent;
 }
 
 void BlockchainDB::reset_stats()

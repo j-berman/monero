@@ -77,6 +77,6 @@ private:
     std::vector<uint8_t> fcmp_pp_proof;
     uint8_t n_layers;
     fcmp_pp::TreeRootShared tree_root;
-    std::vector<crypto::ec_point> pseudo_outs;
-    std::vector<crypto::key_image> key_images;
+    std::vector<crypto::ec_point_384> pseudo_outs;
+    std::vector<crypto::key_image_384> key_images;
 };

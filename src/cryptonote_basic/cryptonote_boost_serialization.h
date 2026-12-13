@@ -72,6 +72,16 @@ namespace boost
     a & reinterpret_cast<char (&)[sizeof(crypto::key_image)]>(x);
   }
   template <class Archive>
+  inline void serialize(Archive &a, crypto::key_image_384 &x, const boost::serialization::version_type ver)
+  {
+    a & reinterpret_cast<char (&)[sizeof(crypto::key_image_384)]>(x);
+  }
+  template <class Archive>
+  inline void serialize(Archive &a, crypto::ec_point_384 &x, const boost::serialization::version_type ver)
+  {
+    a & reinterpret_cast<char (&)[sizeof(crypto::ec_point_384)]>(x);
+  }
+  template <class Archive>
   inline void serialize(Archive &a, crypto::view_tag &x, const boost::serialization::version_type ver)
   {
     a & reinterpret_cast<char (&)[sizeof(crypto::view_tag)]>(x);
@@ -114,12 +124,10 @@ namespace boost
   }
 
   template <class Archive>
-  inline void serialize(Archive &a, cryptonote::txout_to_carrot_v1 &x, const boost::serialization::version_type ver)
+  inline void serialize(Archive &a, cryptonote::txout_to_fcmp_pp_v1 &x, const boost::serialization::version_type ver)
   {
     a & x.key;
-    // TODO: the rest of Carrot
-    // a & x.view_tag.bytes;
-    // a & x.encrypted_janus_anchor.bytes;
+    a & x.view_tag;
   }
 
   template <class Archive>
@@ -137,12 +145,9 @@ namespace boost
   }
 
   template <class Archive>
-  inline void serialize(Archive &a, cryptonote::txin_to_scripthash &x, const boost::serialization::version_type ver)
+  inline void serialize(Archive &a, cryptonote::txin_to_fcmp_pp_v1 &x, const boost::serialization::version_type ver)
   {
-    a & x.prev;
-    a & x.prevout;
-    a & x.script;
-    a & x.sigset;
+    a & x.k_image;
   }
 
   template <class Archive>

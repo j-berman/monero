@@ -42,8 +42,8 @@ namespace tests_common
     const fcmp_pp::FcmpPpProof &fcmp_pp_proof,
     const uint8_t n_layers,
     const crypto::ec_point &tree_root_bytes,
-    const std::vector<crypto::ec_point> &pseudo_outs,
-    const std::vector<crypto::key_image> &key_images);
+    const std::vector<crypto::ec_point_384> &pseudo_outs,
+    const std::vector<crypto::key_image_384> &key_images);
 
   bool read_fcmp_pp_verify_input_from_file(
     const std::size_t n_inputs,
@@ -51,6 +51,6 @@ namespace tests_common
     fcmp_pp::FcmpPpProof &fcmp_pp_proof,
     uint8_t &n_layers,
     fcmp_pp::TreeRootShared &tree_root,
-    std::vector<crypto::ec_point> &pseudo_outs,
-    std::vector<crypto::key_image> &key_images);
+    std::vector<crypto::ec_point_384> &pseudo_outs,
+    std::vector<crypto::key_image_384> &key_images);
 }

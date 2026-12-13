@@ -319,17 +319,19 @@ namespace cryptonote
      * @param key_image_infos [out] the spent key images' information
      * @return true
      */
-    bool get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes& key_image_infos) const;
+    bool get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes_t& key_image_infos) const;
 
     /**
      * @brief check for presence of key images in the pool
      *
      * @param key_images [in] vector of key images to check
+     * @param key_images_384 [in] vector of 384-bit key images to check
      * @param spent [out] vector of bool to return
+     * @param spent_384 [out] vector of bool to return
      *
      * @return true
      */
-    bool check_for_key_images(const std::vector<crypto::key_image>& key_images, std::vector<bool>& spent) const;
+    bool check_for_key_images(const std::vector<crypto::key_image>& key_images, const std::vector<crypto::key_image_384>& key_images_384, std::vector<bool>& spent, std::vector<bool>& spent_384) const;
 
     /**
      * @brief get a specific transaction from the pool
@@ -519,7 +521,7 @@ namespace cryptonote
      *
      * @return true if the spent key image is present, otherwise false
      */
-    bool have_tx_keyimg_as_spent(const crypto::key_image& key_im, const crypto::hash& txid) const;
+    bool have_tx_keyimg_as_spent(const cryptonote::key_image_v& key_im, const crypto::hash& txid) const;
 
     /**
      * @brief check if any spent key image in a transaction is in the pool
@@ -588,10 +590,24 @@ namespace cryptonote
      *  transaction on the assumption that the original will not be in a
      *  block again.
      */
-    typedef boost::bimap<
+    struct key_images_container_t
+    {
+      boost::bimap<
         boost::bimaps::unordered_multiset_of<crypto::key_image>,
         boost::bimaps::unordered_multiset_of<crypto::hash>
-      > key_images_container;
+      > k_imgs;
+
+      boost::bimap<
+        boost::bimaps::unordered_multiset_of<crypto::key_image_384>,
+        boost::bimaps::unordered_multiset_of<crypto::hash>
+      > k_imgs_384;
+
+      void clear()
+      {
+        k_imgs.clear();
+        k_imgs_384.clear();
+      }
+    };
 
 #if defined(DEBUG_CREATE_BLOCK_TEMPLATE)
 public:
@@ -602,7 +618,7 @@ private:
 #endif
 
     //! container for spent key images from the transactions in the pool
-    key_images_container m_spent_key_images;  
+    key_images_container_t m_spent_key_images;
 
     //TODO: this time should be a named constant somewhere, not hard-coded
     //! interval on which to check for stale/"stuck" transactions

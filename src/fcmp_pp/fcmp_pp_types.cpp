@@ -37,7 +37,9 @@ namespace fcmp_pp
 //----------------------------------------------------------------------------------------------------------------------
 // Helpers
 //----------------------------------------------------------------------------------------------------------------------
-OutputTuple output_tuple_from_bytes(const crypto::ec_point &O, const crypto::ec_point &I, const crypto::ec_point &C)
+OutputTuple output_tuple_from_bytes(const crypto::ec_point_384 &O,
+    const crypto::ec_point_384 &I,
+    const crypto::ec_point_384 &C)
 {
     OutputTuple output_tuple;
 
@@ -82,8 +84,8 @@ FcmpPpVerifyInput fcmp_pp_verify_input_new(const crypto::hash &signable_tx_hash,
         const fcmp_pp::FcmpPpProof &fcmp_pp_proof,
         const std::size_t n_tree_layers,
         const fcmp_pp::TreeRootShared &tree_root,
-        const std::vector<crypto::ec_point> &pseudo_outs,
-        const std::vector<crypto::key_image> &key_images)
+        const std::vector<crypto::ec_point_384> &pseudo_outs,
+        const std::vector<crypto::key_image_384> &key_images)
 {
     FcmpPpVerifyInputUnsafe *raw_ptr;
     TRY_ENTRY();
@@ -138,59 +140,6 @@ std::size_t n_inputs_in_fcmp_pp(const FcmpPpVerifyInput &fcmp_pp_verify_input)
 {
     CHECK_AND_ASSERT_THROW_MES(fcmp_pp_verify_input != nullptr, "nullptr FCMP++ verify input");
     return ::fcmp_pp_n_inputs(fcmp_pp_verify_input.get());
-}
-//----------------------------------------------------------------------------------------------------------------------
-//----------------------------------------------------------------------------------------------------------------------
-const crypto::public_key &output_pubkey_cref(const OutputPair &output_pair)
-{
-    struct output_pair_visitor
-    {
-        const crypto::public_key &operator()(const LegacyOutputPair &o) const
-        { return o.output_pubkey; }
-        const crypto::public_key &operator()(const CarrotOutputPairV1 &o) const
-        { return o.output_pubkey; }
-    };
-
-    return std::visit(output_pair_visitor{}, output_pair);
-}
-//----------------------------------------------------------------------------------------------------------------------
-const crypto::ec_point &commitment_cref(const OutputPair &output_pair)
-{
-    struct output_pair_visitor
-    {
-        const crypto::ec_point &operator()(const LegacyOutputPair &o) const
-        { return o.commitment; }
-        const crypto::ec_point &operator()(const CarrotOutputPairV1 &o) const
-        { return o.commitment; }
-    };
-
-    return std::visit(output_pair_visitor{}, output_pair);
-}
-//----------------------------------------------------------------------------------------------------------------------
-bool output_checked_for_torsion(const OutputPair &output_pair)
-{
-    struct output_pair_visitor
-    {
-        bool operator()(const LegacyOutputPair&) const
-        { return false; }
-        bool operator()(const CarrotOutputPairV1&) const
-        { return true; }
-    };
-
-    return std::visit(output_pair_visitor{}, output_pair);
-}
-//----------------------------------------------------------------------------------------------------------------------
-bool use_biased_hash_to_point(const OutputPair &output_pair)
-{
-    struct output_pair_visitor
-    {
-        bool operator()(const LegacyOutputPair&) const
-        { return true; }
-        bool operator()(const CarrotOutputPairV1&) const
-        { return false; }
-    };
-
-    return std::visit(output_pair_visitor{}, output_pair);
 }
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------

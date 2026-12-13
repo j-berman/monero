@@ -508,14 +508,14 @@ private:
    * @param commitment the rct commitment to the output amount
    * @return amount output index
    */
-  virtual uint64_t add_output(const crypto::hash& tx_hash, const tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) = 0;
+  virtual uint64_t add_legacy_output(const crypto::hash& tx_hash, const tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) = 0;
 
   /**
    * @brief store amount output indices for a tx's outputs
    *
    * The subclass implementing this will add the amount output indices to its
    * backing store in a suitable manner. The tx_id will be the same one that
-   * was returned from #add_output().
+   * was returned from #add_legacy_output().
    *
    * If any of this cannot be done, the subclass should throw the corresponding
    * subclass of DB_EXCEPTION
@@ -538,6 +538,18 @@ private:
   virtual void add_spent_key(const crypto::key_image& k_image) = 0;
 
   /**
+   * @brief store a 384-bit spent key
+   *
+   * The subclass implementing this will store the spent key image.
+   *
+   * If any of this cannot be done, the subclass should throw the corresponding
+   * subclass of DB_EXCEPTION
+   *
+   * @param k_image the spent key image to store
+   */
+  virtual void add_spent_key(const crypto::key_image_384& k_image) = 0;
+
+  /**
    * @brief remove a spent key
    *
    * The subclass implementing this will remove the key image.
@@ -550,13 +562,25 @@ private:
   virtual void remove_spent_key(const crypto::key_image& k_image) = 0;
 
   /**
+   * @brief remove a 384-bit spent key
+   *
+   * The subclass implementing this will remove the key image.
+   *
+   * If any of this cannot be done, the subclass should throw the corresponding
+   * subclass of DB_EXCEPTION
+   *
+   * @param k_image the spent key image to remove
+   */
+  virtual void remove_spent_key(const crypto::key_image_384& k_image) = 0;
+
+  /**
    * @brief grow the tree with provided compressed tree extension
    *
    * @param tree_extension tree extension containing compressed points
    *
    * @return the new tree edge
    */
-  virtual std::vector<crypto::ec_point> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) = 0;
+  virtual std::vector<crypto::ec_point_384> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) = 0;
 
   /**
    * @brief trim the leaves from the tree to the new number of leaf tuples. The block `trim_block_idx`
@@ -579,7 +603,7 @@ private:
    */
   virtual void trim_layers(const uint64_t new_n_leaf_tuples,
     const std::vector<uint64_t> &new_n_elems_per_layer,
-    const std::vector<crypto::ec_point> &new_tree_edge,
+    const std::vector<crypto::ec_point_384> &new_tree_edge,
     const uint64_t new_root_layer_idx) = 0;
 
     /**
@@ -588,10 +612,10 @@ private:
    * If any of this cannot be done, the subclass should throw the corresponding
    * subclass of DB_EXCEPTION
    *
-   * @param outs_by_last_locked_block outs grouped by last locked block
-   * @param timelocked_outputs custom timelocked outputs
+   * @param last_locked_block output's last locked block
+   * @param coinbase_outs coinbase outputs
    */
-  virtual void add_locked_outs(const fcmp_pp::OutsByLastLockedBlock& outs_by_last_locked_block, const std::unordered_map<uint64_t/*unified_id*/, uint64_t/*last locked block_id*/>& timelocked_outputs) = 0;
+  virtual void add_locked_coinbase_outs(const uint64_t last_locked_block, const std::vector<fcmp_pp::FcmpPpOutput> &coinbase_outs) = 0;
 
   /**
    * @brief get the outputs that are staged for insertion to the tree with last locked block provided
@@ -600,14 +624,23 @@ private:
    *
    * @param block_id the block idx
    */
-  virtual std::vector<fcmp_pp::UnifiedOutput> get_outs_at_last_locked_block_idx(uint64_t block_id) const = 0;
+  virtual std::vector<fcmp_pp::FcmpPpOutput> get_coinbase_outs_at_last_locked_block_idx(uint64_t block_id) const = 0;
 
   /**
    * @brief delete the locked outputs that were staged for insertion to the tree for a given last locked block
    *
    * @param block_id the outputs' last locked block idx
    */
-  virtual void del_locked_outs_at_block_idx(uint64_t block_idx) = 0;
+  virtual void del_locked_coinbase_outs_at_block_idx(uint64_t block_idx) = 0;
+
+  /**
+   * @brief get FCMP++ coinbase outputs from the provided block idx
+   *
+   * @param block_id the block idx the coinbase outputs are in
+   *
+   * @return the coinbase outputs
+   */
+  virtual std::vector<fcmp_pp::FcmpPpOutput> get_fcmp_pp_coinbase_outs(const uint64_t block_idx) const = 0;
 
   /**
    * @brief get the total number of leaf tuples in the tree
@@ -640,7 +673,7 @@ private:
    *
    * @return the last element of every layer
    */
-  virtual std::vector<crypto::ec_point> get_tree_edge(uint64_t block_id) const = 0;
+  virtual std::vector<crypto::ec_point_384> get_tree_edge(uint64_t block_id) const = 0;
 
   /**
    * @brief save the tree's metadata at the time the provided block is the tip of the chain
@@ -649,7 +682,7 @@ private:
    * @param n_leaf_tuples the number of leaf tuples in the tree
    * @param tree_edge the last element of every layer in the tree
    */
-  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point> &tree_edge) = 0;
+  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) = 0;
 
   /**
    * @brief delete the tree's metadata saved for a corresponding tip block idx
@@ -676,16 +709,14 @@ private:
    * saving staged locked outputs to the db, and advancing the FCMP++ tree.
    *
    * @param block_idx the block entering the chain
-   * @param first_unified_id the first unified id of the first new default locked output from the block entering the chain
    * @param miner_tx the block's miner transaction
    * @param txs the block's non-miner transactions
-   * @param transparent_amount_commitments pre-calculated transparent amount commitments
+   * @param transparent_amount_commitments pre-calculated transparent amount commitments (of post-FCMP++ fork txs)
    */
   void handle_fcmp_tree(const uint64_t block_idx,
-    const uint64_t first_unified_id,
     const transaction &miner_tx,
     const std::vector<std::pair<transaction, blobdata>> &txs,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments);
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments);
 
   /**
    * @brief use the provided outputs to grow the FCMP++ curve tree and save all relevant data in the db
@@ -693,7 +724,7 @@ private:
    * @param block_idx the block being entering the chain
    * @param new_outputs all new outputs to grow the tree with
    */
-  void grow_tree(const uint64_t block_idx, std::vector<fcmp_pp::UnifiedOutput> &&new_outputs);
+  void grow_tree(const uint64_t block_idx, std::vector<fcmp_pp::FcmpPpOutput> &&new_outputs);
 
   /**
    * @brief trim the tree to the new number of leaf tuples
@@ -721,11 +752,10 @@ protected:
    * @param blk_hash hash of the block which has the transaction
    * @param tx the transaction to add
    * @param blob for `tx`
-   * @param transparent_amount_commitments pre-calculated transparent amount commitments
    * @param tx_hash_ptr the hash of the transaction, if already calculated
    * @param tx_prunable_hash_ptr the hash of the prunable part of the transaction, if already calculated
    */
-  void add_transaction(const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments, const crypto::hash* tx_hash_ptr = NULL, const crypto::hash* tx_prunable_hash_ptr = NULL);
+  void add_transaction(const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const crypto::hash* tx_hash_ptr = NULL, const crypto::hash* tx_prunable_hash_ptr = NULL);
 
   /**
    * @brief advance the FCMP++ curve tree as the provided block_idx enters the chain. This handles
@@ -734,7 +764,7 @@ protected:
    * @param block_idx the block being entering the chain
    * @param known_new_outputs the default locked new outputs to grow the tree with
    */
-  void advance_tree(const uint64_t block_idx, const std::vector<fcmp_pp::UnifiedOutput> &known_new_outputs);
+  void advance_tree(const uint64_t block_idx, const std::vector<fcmp_pp::FcmpPpOutput> &known_new_outputs);
 
   /**
    * @brief trim a block's worth of data from the tree, placing locked outputs back in the db. When popping a block,
@@ -996,7 +1026,7 @@ public:
                             , const difficulty_type& cumulative_difficulty
                             , const uint64_t& coins_generated
                             , const std::vector<std::pair<transaction, blobdata>>& txs
-                            , const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments
+                            , const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments
                             );
 
   /**
@@ -1683,13 +1713,31 @@ public:
   virtual bool has_key_image(const crypto::key_image& img) const = 0;
 
   /**
+   * @brief check if a 384-bit key image is stored as spent
+   *
+   * @param img the key image to check for
+   *
+   * @return true if the image is present, otherwise false
+   */
+  virtual bool has_key_image(const crypto::key_image_384& img) const = 0;
+
+  /**
    * @brief check if key images are stored as spent
    *
    * @param img the key images to check for
    *
    * @return true at element `i` if the `img[i]` is present, otherwise false
    */
-  virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const;
+  virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const = 0;
+
+  /**
+   * @brief check if key images are stored as spent
+   *
+   * @param img the key images to check for
+   *
+   * @return true at element `i` if the `img[i]` is present, otherwise false
+   */
+  virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image_384> img) const = 0;
 
   /**
    * @brief add a txpool transaction
@@ -1848,21 +1896,6 @@ public:
   virtual bool for_all_txpool_txes(std::function<bool(const crypto::hash&, const txpool_tx_meta_t&, const cryptonote::blobdata_ref*)>, bool include_blob = false, relay_category category = relay_category::broadcasted) const = 0;
 
   /**
-   * @brief runs a function over all key images stored
-   *
-   * The subclass should run the passed function for each key image it has
-   * stored, passing the key image as its parameter.
-   *
-   * If any call to the function returns false, the subclass should return
-   * false.  Otherwise, the subclass returns true.
-   *
-   * @param std::function fn the function to run
-   *
-   * @return false if the function returns false for any key image, otherwise true
-   */
-  virtual bool for_all_key_images(std::function<bool(const crypto::key_image&)>) const = 0;
-
-  /**
    * @brief runs a function over a range of blocks
    *
    * The subclass should run the passed function for each block in the
@@ -1991,7 +2024,7 @@ public:
    *
    * @return n tree layers when blk_idx was chain tip
    */
-  virtual uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point &tree_root_out) const = 0;
+  virtual uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point_384 &tree_root_out) const = 0;
 
   //
   // Hard fork related storage

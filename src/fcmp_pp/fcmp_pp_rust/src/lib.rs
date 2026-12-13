@@ -49,6 +49,7 @@ macro_rules! static_assert_alignment {
     };
 }
 
+// FIXME: update for 384-bit crypto
 static_assert_size_eq!(SeleneScalar, 32);
 static_assert_alignment!(SeleneScalar, size_of::<usize>());
 

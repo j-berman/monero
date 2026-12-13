@@ -202,10 +202,11 @@ static_assert(CURRENCY_PROTOCOL_MAX_OBJECT_REQUEST_COUNT >= BLOCKS_SYNCHRONIZING
 #define HF_VERSION_VIEW_TAGS                    15
 #define HF_VERSION_2021_SCALING                 15
 #define MAX_HF_VERSION                          16 // max version supported by code, not necessarily activated/enabled TODO: FCMP++
-#define HF_VERSION_FCMP_PLUS_PLUS               17
-#define HF_VERSION_CARROT                       17
-#define HF_VERSION_REJECT_UNMIXABLE_V1          17
-#define HF_VERSION_REJECT_UNLOCK_TIME           17
+#define HF_VERSION_COINBASE_FCMP_PLUS_PLUS      17
+#define HF_VERSION_FCMP_PLUS_PLUS               18
+#define HF_VERSION_CARROT                       18
+#define HF_VERSION_REJECT_UNMIXABLE_V1          18
+#define HF_VERSION_REJECT_UNLOCK_TIME           18
 #define HF_VERSION_RELATIVE_LOCK                18
 
 #define PER_KB_FEE_QUANTIZATION_DECIMALS        8

@@ -60,10 +60,10 @@ public:
 
     virtual typename C::Scalar zero_scalar() const = 0;
 
-    virtual crypto::ec_scalar to_bytes(const typename C::Scalar &scalar) const = 0;
-    virtual crypto::ec_point to_bytes(const typename C::Point &point) const = 0;
+    virtual crypto::ec_scalar_384 to_bytes(const typename C::Scalar &scalar) const = 0;
+    virtual crypto::ec_point_384 to_bytes(const typename C::Point &point) const = 0;
 
-    virtual typename C::Point from_bytes(const crypto::ec_point &bytes) const = 0;
+    virtual typename C::Point from_bytes(const crypto::ec_point_384 &bytes) const = 0;
 
     virtual std::string to_string(const typename C::Scalar &scalar) const = 0;
     virtual std::string to_string(const typename C::Point &point) const = 0;
@@ -92,10 +92,10 @@ public:
 
     Scalar zero_scalar() const override;
 
-    crypto::ec_scalar to_bytes(const Scalar &scalar) const override;
-    crypto::ec_point to_bytes(const Point &point) const override;
+    crypto::ec_scalar_384 to_bytes(const Scalar &scalar) const override;
+    crypto::ec_point_384 to_bytes(const Point &point) const override;
 
-    Point from_bytes(const crypto::ec_point &bytes) const override;
+    Point from_bytes(const crypto::ec_point_384 &bytes) const override;
 
     std::string to_string(const Scalar &scalar) const override;
     std::string to_string(const Point &point) const override;
@@ -124,10 +124,10 @@ public:
 
     Scalar zero_scalar() const override;
 
-    crypto::ec_scalar to_bytes(const Scalar &scalar) const override;
-    crypto::ec_point to_bytes(const Point &point) const override;
+    crypto::ec_scalar_384 to_bytes(const Scalar &scalar) const override;
+    crypto::ec_point_384 to_bytes(const Point &point) const override;
 
-    Point from_bytes(const crypto::ec_point &bytes) const override;
+    Point from_bytes(const crypto::ec_point_384 &bytes) const override;
 
     std::string to_string(const Scalar &scalar) const override;
     std::string to_string(const Point &point) const override;

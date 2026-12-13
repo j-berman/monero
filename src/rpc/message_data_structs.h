@@ -104,7 +104,22 @@ namespace rpc
     bool double_spend_seen;
   };
 
-  typedef std::unordered_map<crypto::key_image, std::vector<crypto::hash> > key_images_with_tx_hashes;
+  struct key_images_with_tx_hashes_t
+  {
+    std::unordered_map<crypto::key_image, std::vector<crypto::hash> > k_imgs;
+    std::unordered_map<crypto::key_image_384, std::vector<crypto::hash> > k_imgs_384;
+
+    size_t size() const
+    {
+      return k_imgs.size() + k_imgs_384.size();
+    };
+
+    void reserve(size_t n)
+    {
+      // Won't be using k_imgs for long
+      k_imgs_384.reserve(n);
+    }
+  };
 
   struct output_amount_count
   {

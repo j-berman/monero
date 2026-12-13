@@ -30,6 +30,7 @@
 #include "common/command_line.h"
 #include "net/parse.h"
 #include "daemon/command_parser_executor.h"
+#include "string_tools.h"
 #include <boost/filesystem.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -325,11 +326,9 @@ bool t_command_parser_executor::is_key_image_spent(const std::vector<std::string
   }
 
   const std::string& str = args.front();
-  crypto::key_image ki;
-  crypto::hash hash;
-  if (parse_hash256(str, hash))
+  cryptonote::key_image_v ki;
+  if (parse_ki(str, ki))
   {
-    memcpy(&ki, &hash, sizeof(ki));
     m_executor.is_key_image_spent(ki);
   }
 

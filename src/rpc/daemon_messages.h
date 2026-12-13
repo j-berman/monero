@@ -137,9 +137,11 @@ BEGIN_RPC_MESSAGE_CLASS(KeyImagesSpent);
   };
   BEGIN_RPC_MESSAGE_REQUEST;
     RPC_MESSAGE_MEMBER(std::vector<crypto::key_image>, key_images);
+    RPC_MESSAGE_MEMBER(std::vector<crypto::key_image_384>, key_images_384);
   END_RPC_MESSAGE_REQUEST;
   BEGIN_RPC_MESSAGE_RESPONSE;
     RPC_MESSAGE_MEMBER(std::vector<uint64_t>, spent_status);
+    RPC_MESSAGE_MEMBER(std::vector<uint64_t>, spent_status_384);
   END_RPC_MESSAGE_RESPONSE;
 END_RPC_MESSAGE_CLASS;
 
@@ -321,7 +323,7 @@ BEGIN_RPC_MESSAGE_CLASS(GetTransactionPool);
     END_RPC_MESSAGE_REQUEST;
   BEGIN_RPC_MESSAGE_RESPONSE;
     RPC_MESSAGE_MEMBER(std::vector<cryptonote::rpc::tx_in_pool>, transactions);
-    RPC_MESSAGE_MEMBER(key_images_with_tx_hashes, key_images);
+    RPC_MESSAGE_MEMBER(key_images_with_tx_hashes_t, key_images);
   END_RPC_MESSAGE_RESPONSE;
 END_RPC_MESSAGE_CLASS;
 

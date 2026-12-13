@@ -37,25 +37,19 @@ namespace cryptonote
 struct pool_supplement;
 
 /**
- * @brief Add the tx's output pub keys and commitments to the collection
+ * @brief Add the FCMP++ tx's compressed points we want to validate to the collection
  *
  * @param tx
  * @param transparent_amount_commitments pre-calculated transparent amount commitments
- * @param pubkeys_and_commitments_inout the collection by ref
+ * @param points_out the collection by ref
  * @return successful insert
  */
-bool collect_pubkeys_and_commitments(const transaction& tx,
-    const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments,
-    std::vector<rct::key> &pubkeys_and_commitments_inout);
+bool collect_fcmp_pp_points(const transaction& tx,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<crypto::ec_point_384> &points_out);
 
-void collect_transparent_amount_commitments(
-    const transaction &miner_tx,
-    const std::vector<std::pair<transaction, blobdata>> &tx_pairs,
-    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout);
-
-void collect_transparent_amount_commitments(
-    const pool_supplement &ps,
-    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout);
+void collect_fcmp_pp_coinbase_amount_commitments(const transaction &tx,
+    std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments_inout);
 
 /**
  * @brief Get the maximum transaction weight for a given hardfork
@@ -122,7 +116,7 @@ bool ver_input_proofs_rings(transaction& tx, const rct::ctkeyM &dereferenced_mix
  * @return true when verRctNonSemanticsSimple() w/ expanded tx.rct_signatures would return true
  * @return false when verRctNonSemanticsSimple() w/ expanded tx.rct_signatures would return false
  */
-bool ver_input_proofs_fcmps(transaction& tx, const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root);
+bool ver_input_proofs_fcmps(transaction& tx, const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root);
 
 /**
  * @brief Make an ID for the parameters to ver_input_proofs_rings() for a transaction and its dereferenced chain data
@@ -136,10 +130,10 @@ bool ver_input_proofs_fcmps(transaction& tx, const std::pair<crypto::ec_point, u
  */
 crypto::hash make_input_verification_id(const crypto::hash &tx_hash, const rct::ctkeyM &dereferenced_mix_ring);
 crypto::hash make_input_verification_id(const crypto::hash &tx_hash,
-    const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root);
+    const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root);
 crypto::hash make_input_verification_id(const transaction &tx,
     const rct::ctkeyM &dereferenced_mix_ring,
-    const std::pair<crypto::ec_point, uint8_t> &dereferenced_fcmp_root);
+    const std::pair<crypto::ec_point_384, uint8_t> &dereferenced_fcmp_root);
 
 /**
  * @brief Verify the semantics of a group of RingCT signatures as a batch (if applicable)
@@ -189,7 +183,6 @@ public:
 private:
     // The only function which can set nic_verified_hf_version to non-zero value
     friend bool ver_non_input_consensus(pool_supplement& ps,
-        std::unordered_map<uint64_t, rct::key>& transparent_amount_commitments_inout,
         tx_verification_context& tvc,
         std::uint8_t hf_version);
 
@@ -215,7 +208,7 @@ private:
 bool batch_ver_fcmp_pp_consensus
 (
     pool_supplement& ps,
-    const std::unordered_map<uint64_t, std::pair<crypto::ec_point, uint8_t>>& tree_root_by_block_index,
+    const std::unordered_map<uint64_t, std::pair<crypto::ec_point_384, uint8_t>>& tree_root_by_block_index,
     std::unordered_map<crypto::hash, crypto::hash> &valid_input_verification_id_by_txid_out
 );
 
@@ -242,7 +235,7 @@ bool ver_fcmp_pp_tx_reference_block_not_too_high(const crypto::hash &tx_hash,
  *     3. Check tx version <= get_maximum_transaction_version()
  *     4. Check tx weight < get_transaction_weight_limit()
  *     5. Passes core::check_tx_semantic()
- *     6. Passes Blockchain::check_tx_outputs()
+ *     6. Passes Blockchain::check_non_coinbase_tx_outputs()
  *     7. Passes ver_mixed_rct_semantics() [Uses batch RingCT verification when applicable]
  *     8. Passes verPointsForTorsion() for applicable outputs
  *     9. Prevent unlock_time, except relative locks
@@ -263,7 +256,6 @@ bool ver_non_input_consensus(const transaction& tx, tx_verification_context& tvc
     std::uint8_t hf_version);
 
 bool ver_non_input_consensus(pool_supplement& ps,
-    std::unordered_map<uint64_t, rct::key>& transparent_amount_commitments_inout,
     tx_verification_context& tvc,
     std::uint8_t hf_version);
 

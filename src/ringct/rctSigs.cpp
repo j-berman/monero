@@ -39,7 +39,6 @@
 #include "bulletproofs_plus.h"
 #include "cryptonote_config.h"
 #include "device/device.hpp"
-#include "fcmp_pp/fcmp_pp_crypto.h"
 #include "fcmp_pp/verify.h"
 #include "scope_guard.h"
 #include "serialization/crypto.h"
@@ -612,12 +611,25 @@ namespace rct {
 
       std::stringstream ss;
       binary_archive<true> ba(ss);
-      const size_t inputs = !rct::is_rct_simple(rv.type) ? rv.mixRing.at(0).size()
-        : rct::is_rct_fcmp(rv.type) ? 0
-        : rv.mixRing.size();
-      CHECK_AND_ASSERT_THROW_MES(rct::is_rct_fcmp(rv.type) || inputs > 0, "Empty pseudoOuts");
-      const size_t outputs = rv.ecdhInfo.size();
       key prehash;
+
+      size_t inputs = 0;
+      size_t outputs = 0;
+      if (rct::is_rct_fcmp(rv.type))
+      {
+        inputs = 0; // not used
+        outputs = rv.fcmpPpEcdhInfo.size();
+      }
+      else
+      {
+        inputs = rct::is_rct_simple(rv.type)
+          ? rv.mixRing.size()
+          : rv.mixRing.at(0).size();
+        outputs = rv.ecdhInfo.size();
+        CHECK_AND_ASSERT_THROW_MES(inputs > 0, "Empty inputs");
+      }
+
+      CHECK_AND_ASSERT_THROW_MES(outputs > 0, "Empty outputs");
       CHECK_AND_ASSERT_THROW_MES(const_cast<rctSig&>(rv).serialize_rctsig_base(ba, inputs, outputs),
           "Failed to serialize rctSigBase");
       const std::string sig_base_blob = ss.str();
@@ -1383,25 +1395,29 @@ done:
           CHECK_AND_ASSERT_MES(rvp, false, "rctSig pointer is NULL");
           const rctSig &rv = *rvp;
           CHECK_AND_ASSERT_MES(is_rct_simple(rv.type), false, "verRctSemanticsSimple called on non simple rctSig");
+          const bool fcmp = is_rct_fcmp(rv.type);
           const bool bulletproof = is_rct_bulletproof(rv.type);
           const bool bulletproof_plus = is_rct_bulletproof_plus(rv.type);
-          if (bulletproof || bulletproof_plus)
+          if (fcmp)
+          {
+
+            CHECK_AND_ASSERT_THROW_MES(false, "TODO: check rv.fcmpPpCommitments.size() against compatible BP+-384");
+            CHECK_AND_ASSERT_MES(rv.p.MGs.empty(), false, "MGs are not empty for FCMP++");
+            CHECK_AND_ASSERT_MES(rv.p.CLSAGs.empty(), false, "CLSAGs are not empty for FCMP++");
+            CHECK_AND_ASSERT_MES(rv.p.fcmp_pp_pseudo_outs.size(), false, "Empty pseudo outs");
+            const std::size_t n_inputs = rv.p.fcmp_pp_pseudo_outs.size();
+            CHECK_AND_ASSERT_MES(n_inputs <= FCMP_PLUS_PLUS_MAX_INPUTS, false, "Too many pseudo outs");
+            CHECK_AND_ASSERT_MES(rv.p.n_tree_layers > 0, false, "0 tree layers");
+            CHECK_AND_ASSERT_MES(rv.p.n_tree_layers <= FCMP_PLUS_PLUS_MAX_LAYERS, false, "Too many layers");
+            CHECK_AND_ASSERT_MES(rv.p.fcmp_pp.size() == fcmp_pp::fcmp_pp_proof_len(n_inputs, rv.p.n_tree_layers), false, "Unexpected FCMP++ proof size");
+          }
+          else if (bulletproof || bulletproof_plus)
           {
             if (bulletproof_plus)
               CHECK_AND_ASSERT_MES(rv.outPk.size() == n_bulletproof_plus_amounts(rv.p.bulletproofs_plus), false, "Mismatched sizes of outPk and bulletproofs_plus");
             else
               CHECK_AND_ASSERT_MES(rv.outPk.size() == n_bulletproof_amounts(rv.p.bulletproofs), false, "Mismatched sizes of outPk and bulletproofs");
-            if (rv.type == RCTTypeFcmpPlusPlus)
-            {
-              CHECK_AND_ASSERT_MES(rv.p.MGs.empty(), false, "MGs are not empty for FCMP++");
-              CHECK_AND_ASSERT_MES(rv.p.CLSAGs.empty(), false, "CLSAGs are not empty for FCMP++");
-              CHECK_AND_ASSERT_MES(rv.p.pseudoOuts.size(), false, "Empty pseudo outs");
-              CHECK_AND_ASSERT_MES(rv.p.pseudoOuts.size() <= FCMP_PLUS_PLUS_MAX_INPUTS, false, "Too many pseudo outs");
-              CHECK_AND_ASSERT_MES(rv.p.n_tree_layers > 0, false, "0 tree layers");
-              CHECK_AND_ASSERT_MES(rv.p.n_tree_layers <= FCMP_PLUS_PLUS_MAX_LAYERS, false, "Too many layers");
-              CHECK_AND_ASSERT_MES(rv.p.fcmp_pp.size() == fcmp_pp::fcmp_pp_proof_len(rv.p.pseudoOuts.size(), rv.p.n_tree_layers), false, "Unexpected FCMP++ proof size");
-            }
-            else if (is_rct_clsag(rv.type))
+            if (is_rct_clsag(rv.type))
             {
               CHECK_AND_ASSERT_MES(rv.p.MGs.empty(), false, "MGs are not empty for CLSAG");
               CHECK_AND_ASSERT_MES(rv.p.pseudoOuts.size() == rv.p.CLSAGs.size(), false, "Mismatched sizes of rv.p.pseudoOuts and rv.p.CLSAGs");
@@ -1429,6 +1445,9 @@ done:
         for (const rctSig *rvp: rvv)
         {
           const rctSig &rv = *rvp;
+
+          const bool fcmp = is_rct_fcmp(rv.type);
+          CHECK_AND_ASSERT_THROW_MES(!fcmp, "Implement balance check AND verify BP+ for fcmp++-384");
 
           const bool bulletproof = is_rct_bulletproof(rv.type);
           const bool bulletproof_plus = is_rct_bulletproof_plus(rv.type);
@@ -1469,6 +1488,7 @@ done:
             offset += rv.p.rangeSigs.size();
           }
         }
+        static_assert(MAX_HF_VERSION == 16, "IMPLEMENT BP+ VERIFICATION FOR fcmp++-384");
         if (!bpp_proofs.empty() && !verBulletproofPlus(bpp_proofs))
         {
           LOG_PRINT_L1("Aggregate range proof verified failed");
@@ -1609,7 +1629,7 @@ done:
       return decodeRct(rv, sk, i, mask, hwdev);
     }
 
-    bool verPointsForTorsion(const std::vector<key> & pts) {
+    bool verPointsForTorsion(const std::vector<crypto::ec_point_384> & pts) {
       if (pts.empty())
         return true;
 
@@ -1620,14 +1640,15 @@ done:
       {
         tpool.submit(&waiter, [&pts, &all_valid, i]
           {
-            const crypto::ec_point &point = rct::rct2pt(pts[i]);
-            crypto::ec_point torsion_cleared_point;
-            if (crypto::get_valid_torsion_cleared_point_vartime(point, torsion_cleared_point)
-                && point == torsion_cleared_point)
-            {
-              // Point is torsion free if it's equal to itself after clearing torsion
-              return;
-            }
+            const crypto::ec_point_384 &point = pts[i];
+            crypto::ec_point_384 torsion_cleared_point;
+            // if (crypto::get_valid_torsion_cleared_point_vartime(point, torsion_cleared_point)
+            //     && point == torsion_cleared_point)
+            // {
+            //   // Point is torsion free if it's equal to itself after clearing torsion
+            //   return;
+            // }
+            CHECK_AND_ASSERT_THROW_MES(false, "Fix the above and uncomment for fcmp++-384");
             all_valid.store(false);
           });
       }

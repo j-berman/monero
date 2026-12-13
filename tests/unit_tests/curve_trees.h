@@ -39,7 +39,7 @@ using CurveTreesV1 = fcmp_pp::curve_trees::CurveTreesV1;
 //----------------------------------------------------------------------------------------------------------------------
 namespace test
 {
-const std::vector<fcmp_pp::UnifiedOutput> generate_random_outputs(const std::size_t old_n_leaf_tuples,
+const std::vector<fcmp_pp::FcmpPpOutput> generate_random_outputs(const std::size_t old_n_leaf_tuples,
     const std::size_t new_n_leaf_tuples);
 
 std::shared_ptr<CurveTreesV1> init_curve_trees_test(const std::size_t selene_chunk_width,
@@ -64,7 +64,7 @@ public:
     // A complete tree, useful for testing (don't want to keep the whole tree in memory during normal operation)
     struct Tree final
     {
-        std::vector<fcmp_pp::OutputPair> leaves;
+        std::vector<fcmp_pp::FcmpPpOutput> leaves;
         std::vector<Layer<Selene>> c1_layers;
         std::vector<Layer<Helios>> c2_layers;
     };
@@ -77,7 +77,7 @@ public:
     // Grow tree by provided new_n_leaf_tuples
     bool grow_tree(const std::size_t expected_old_n_leaf_tuples,
         const std::size_t new_n_leaf_tuples,
-        const std::vector<fcmp_pp::UnifiedOutput> &new_outputs,
+        const std::vector<fcmp_pp::FcmpPpOutput> &new_outputs,
         const bool audit_tree = true);
 
     // Validate the in-memory tree by re-hashing every layer, starting from root and working down to leaf layer

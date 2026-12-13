@@ -59,6 +59,19 @@
     OBJECT_HAS_MEMBER_OR_THROW(source, #key) \
     cryptonote::json::fromJsonValue(source[#key], dst)
 
+#define GET_FROM_JSON_OBJECT_OPT(source, dst, key, opt_default) \
+  do \
+  { \
+    if (source.HasMember(#key)) \
+    { \
+      cryptonote::json::fromJsonValue(source[#key], dst); \
+    } \
+    else \
+    { \
+      dst = opt_default; \
+    } \
+  } while (0);
+
 namespace cryptonote
 {
 
@@ -210,8 +223,8 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::txin_gen& txin);
 void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txin_to_script& txin);
 void fromJsonValue(const rapidjson::Value& val, cryptonote::txin_to_script& txin);
 
-void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txin_to_scripthash& txin);
-void fromJsonValue(const rapidjson::Value& val, cryptonote::txin_to_scripthash& txin);
+void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txin_to_fcmp_pp_v1& txin);
+void fromJsonValue(const rapidjson::Value& val, cryptonote::txin_to_fcmp_pp_v1& txin);
 
 void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txin_to_key& txin);
 void fromJsonValue(const rapidjson::Value& val, cryptonote::txin_to_key& txin);
@@ -222,8 +235,8 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_target_v& txou
 void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_script& txout);
 void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_script& txout);
 
-void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_carrot_v1& txout);
-void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_carrot_v1& txout);
+void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_fcmp_pp_v1& txout);
+void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_fcmp_pp_v1& txout);
 
 void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_key& txout);
 void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_key& txout);

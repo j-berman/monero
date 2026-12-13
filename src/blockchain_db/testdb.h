@@ -113,29 +113,34 @@ public:
   virtual bool can_thread_bulk_indices() const override { return false; }
   virtual std::vector<std::vector<uint64_t>> get_tx_amount_output_indices(const uint64_t tx_index, size_t n_txes) const override { return std::vector<std::vector<uint64_t>>(); }
   virtual bool has_key_image(const crypto::key_image& img) const override { return false; }
+  virtual bool has_key_image(const crypto::key_image_384& img) const override { return false; }
+  virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const override { return {}; }
+  virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image_384> img) const override { return {}; }
   virtual void remove_block() override { }
   virtual uint64_t add_transaction_data(const crypto::hash& blk_hash, const cryptonote::transaction& tx, epee::span<const std::uint8_t> blob, const crypto::hash& tx_hash, const crypto::hash& tx_prunable_hash) override {return 0;}
   virtual void remove_transaction_data(const crypto::hash& tx_hash, const cryptonote::transaction& tx) override {}
-  virtual uint64_t add_output(const crypto::hash& tx_hash, const cryptonote::tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) override {return 0;}
+  virtual uint64_t add_legacy_output(const crypto::hash& tx_hash, const cryptonote::tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) override {return 0;}
   virtual void add_tx_amount_output_indices(const uint64_t tx_index, const std::vector<uint64_t>& amount_output_indices) override {}
   virtual void add_spent_key(const crypto::key_image& k_image) override {}
+  virtual void add_spent_key(const crypto::key_image_384& k_image) override {}
   virtual void remove_spent_key(const crypto::key_image& k_image) override {}
+  virtual void remove_spent_key(const crypto::key_image_384& k_image) override {}
 
-  virtual std::vector<crypto::ec_point> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) override { return std::vector<crypto::ec_point>{}; };
+  virtual std::vector<crypto::ec_point_384> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) override { return std::vector<crypto::ec_point_384>{}; };
   virtual uint64_t trim_leaves(const uint64_t new_n_leaf_tuples, const uint64_t trim_block_idx) override { return 0; };
-  virtual void trim_layers(const uint64_t new_n_leaf_tuples, const std::vector<uint64_t> &new_n_elems_per_layer, const std::vector<crypto::ec_point> &new_tree_edge, const uint64_t new_root_layer_idx) override {};
-  virtual void add_locked_outs(const fcmp_pp::OutsByLastLockedBlock& outs_by_last_locked_block, const std::unordered_map<uint64_t/*unified_id*/, uint64_t/*last locked block_id*/>& timelocked_outputs) override {};
-  virtual std::vector<fcmp_pp::UnifiedOutput> get_outs_at_last_locked_block_idx(uint64_t block_id) const override { return std::vector<fcmp_pp::UnifiedOutput>{}; };
-  virtual void del_locked_outs_at_block_idx(uint64_t block_idx) override {};
+  virtual void trim_layers(const uint64_t new_n_leaf_tuples, const std::vector<uint64_t> &new_n_elems_per_layer, const std::vector<crypto::ec_point_384> &new_tree_edge, const uint64_t new_root_layer_idx) override {};
+  virtual void add_locked_coinbase_outs(const uint64_t last_locked_block, const std::vector<fcmp_pp::FcmpPpOutput> &coinbase_outs) override {};
+  virtual std::vector<fcmp_pp::FcmpPpOutput> get_coinbase_outs_at_last_locked_block_idx(uint64_t block_id) const override { return std::vector<fcmp_pp::FcmpPpOutput>{}; };
+  virtual void del_locked_coinbase_outs_at_block_idx(uint64_t block_idx) override {};
+  virtual std::vector<fcmp_pp::FcmpPpOutput> get_fcmp_pp_coinbase_outs(const uint64_t block_idx) const override { return std::vector<fcmp_pp::FcmpPpOutput>{}; };
   virtual uint64_t get_n_leaf_tuples() const override { return 0; };
   virtual uint64_t get_block_n_leaf_tuples(const uint64_t block_idx) const override { return 0; };
-  virtual uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point &tree_root_out) const override { return {}; };
+  virtual uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point_384 &tree_root_out) const override { return {}; };
   virtual uint64_t get_tree_block_idx() const override { return 0; };
-  virtual std::vector<crypto::ec_point> get_tree_edge(uint64_t block_id) const override { return {}; };
-  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point> &tree_edge) override {};
+  virtual std::vector<crypto::ec_point_384> get_tree_edge(uint64_t block_id) const override { return {}; };
+  virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) override {};
   virtual void del_tree_meta(const uint64_t block_idx) override {};
 
-  virtual bool for_all_key_images(std::function<bool(const crypto::key_image&)>) const override { return true; }
   virtual bool for_blocks_range(const uint64_t&, const uint64_t&, std::function<bool(uint64_t, const crypto::hash&, const cryptonote::block&)>) const override { return true; }
   virtual bool for_all_block_info(uint64_t, uint64_t, const std::function<bool(uint64_t, const crypto::hash&, uint64_t)> &f) const override { return true; }
   virtual bool for_all_transactions(std::function<bool(const crypto::hash&, const cryptonote::transaction&)>, bool pruned) const override { return true; }
@@ -162,7 +167,7 @@ public:
                         , const cryptonote::difficulty_type& cumulative_difficulty
                         , const uint64_t& coins_generated
                         , const std::vector<std::pair<cryptonote::transaction, cryptonote::blobdata>>& txs
-                        , const std::unordered_map<uint64_t, rct::key>& transparent_amount_commitments
+                        , const std::unordered_map<uint64_t, crypto::ec_point_384>& transparent_amount_commitments
                         ) override { return cryptonote::BlockchainDB::add_block(blk, block_weight, long_term_block_weight, cumulative_difficulty, coins_generated, txs, transparent_amount_commitments); }
   virtual void add_block( const cryptonote::block& blk
                         , size_t block_weight

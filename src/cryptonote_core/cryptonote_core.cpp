@@ -817,7 +817,7 @@ namespace cryptonote
       return false;
     }
 
-    if(!check_inputs_types_supported(tx))
+    if(!check_non_coinbase_inputs_types_supported(tx, hf_version))
     {
       MERROR_VER("unsupported input types for tx id= " << get_transaction_hash(tx));
       tvc.m_verifivation_failed = true;
@@ -834,9 +834,13 @@ namespace cryptonote
     }
     if (tx.version > 1)
     {
-      if (tx.rct_signatures.outPk.size() != tx.vout.size())
+      const auto &rct_sig = tx.rct_signatures;
+      const bool n_commitments_expected = rct::is_rct_fcmp(rct_sig.type)
+        ? tx.vout.size() == rct_sig.fcmpPpCommitments.size()
+        : tx.vout.size() == rct_sig.outPk.size();
+      if (!n_commitments_expected)
       {
-        MERROR_VER("tx with mismatched vout/outPk count, rejected for tx id= " << get_transaction_hash(tx));
+        MERROR_VER("tx with mismatched vout/commitments count, rejected for tx id= " << get_transaction_hash(tx));
         tvc.m_verifivation_failed = true;
         tvc.m_invalid_output = true;
         return false;
@@ -911,14 +915,23 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::is_key_image_spent(const crypto::key_image &key_image) const
+  bool core::is_key_image_spent(const cryptonote::key_image_v &key_image) const
   {
-    return m_blockchain_storage.have_tx_keyimg_as_spent(key_image);
+    if (key_image.type() == typeid(crypto::key_image))
+      return m_blockchain_storage.have_tx_keyimg_as_spent(boost::get<crypto::key_image>(key_image));
+    else if (key_image.type() == typeid(crypto::key_image_384))
+      return m_blockchain_storage.have_tx_keyimg_as_spent(boost::get<crypto::key_image_384>(key_image));
+    LOG_ERROR("core::is_key_image_spent: unexpected key image type");
+    return true;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::are_key_images_spent(const std::vector<crypto::key_image>& key_im, std::vector<bool> &spent) const
+  bool core::are_key_images_spent(const std::vector<crypto::key_image>& key_im_legacy,
+    const std::vector<crypto::key_image_384>& key_im_384,
+    std::vector<bool> &spent_legacy,
+    std::vector<bool> &spent_384) const
   {
-    spent = m_blockchain_storage.have_tx_keyimges_as_spent(epee::to_span(key_im));
+    spent_legacy = m_blockchain_storage.have_tx_keyimges_as_spent(epee::to_span(key_im_legacy));
+    spent_384 = m_blockchain_storage.have_tx_keyimges_as_spent(epee::to_span(key_im_384));
     return true;
   }
   //-----------------------------------------------------------------------------------------------
@@ -986,11 +999,12 @@ namespace cryptonote
     return res;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::are_key_images_spent_in_pool(const std::vector<crypto::key_image>& key_im, std::vector<bool> &spent) const
+  bool core::are_key_images_spent_in_pool(const std::vector<crypto::key_image>& key_im_legacy, const std::vector<crypto::key_image_384>& key_im_384, std::vector<bool> &spent_legacy, std::vector<bool> &spent_384) const
   {
-    spent.clear();
+    spent_legacy.clear();
+    spent_384.clear();
 
-    return m_mempool.check_for_key_images(key_im, spent);
+    return m_mempool.check_for_key_images(key_im_legacy, key_im_384, spent_legacy, spent_384);
   }
   //-----------------------------------------------------------------------------------------------
   std::pair<boost::multiprecision::uint128_t, boost::multiprecision::uint128_t> core::get_coinbase_tx_sum(const uint64_t start_offset, const size_t count)
@@ -1024,9 +1038,16 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   bool core::check_tx_inputs_keyimages_diff(const transaction& tx)
   {
+    std::unordered_set<crypto::key_image_384> ki_384;
     std::unordered_set<crypto::key_image> ki;
     for(const auto& in: tx.vin)
     {
+      if(in.type() == typeid(txin_to_fcmp_pp_v1))
+      {
+        if(!ki_384.insert(key_image_384_cref(in)).second)
+          return false;
+        continue;
+      }
       CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, false);
       if(!ki.insert(tokey_in.k_image).second)
         return false;
@@ -1040,6 +1061,8 @@ namespace cryptonote
     {
       for(const auto& in: tx.vin)
       {
+        if(in.type() == typeid(txin_to_fcmp_pp_v1)) // no key_offsets
+          continue;
         CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, false);
         for (size_t n = 1; n < tokey_in.key_offsets.size(); ++n)
           if (tokey_in.key_offsets[n] == 0)
@@ -1055,6 +1078,8 @@ namespace cryptonote
     {
       for(const auto& in: tx.vin)
       {
+        if(in.type() == typeid(txin_to_fcmp_pp_v1)) // no key_offsets
+          continue;
         CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, false);
         const std::vector<uint64_t> absolute_offsets = relative_output_offsets_to_absolute(tokey_in.key_offsets);
         for (size_t i = 1; i < absolute_offsets.size(); ++i)
@@ -1074,6 +1099,8 @@ namespace cryptonote
     std::unordered_set<crypto::key_image> ki;
     for(const auto& in: tx.vin)
     {
+      if(in.type() == typeid(txin_to_fcmp_pp_v1)) // see call to verPointsForTorsion in tx_verification_utils.cpp
+        continue;
       CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, false);
       if (rct::ki2rct(tokey_in.k_image) == rct::identity())
         return false;
@@ -1555,7 +1582,7 @@ namespace cryptonote
     return m_mempool.get_transactions_and_spent_keys_info(tx_infos, key_image_infos);
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes& key_image_infos) const
+  bool core::get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes_t& key_image_infos) const
   {
     return m_mempool.get_pool_for_rpc(tx_infos, key_image_infos);
   }

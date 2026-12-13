@@ -28,7 +28,6 @@
 
 set(fcmp_pp_sources
   curve_trees.cpp
-  fcmp_pp_crypto.cpp
   fcmp_pp_types.cpp
   tower_cycle.cpp
   verify.cpp)
