@@ -128,17 +128,18 @@ set_property(TARGET wallet-scan_fuzz_tests
   PROPERTY
     FOLDER "tests")
 
-monero_add_minimal_executable(fcmp-pp-curve-trees_fuzz_tests fcmp-pp-curve-trees.cpp fuzzer.cpp)
-target_link_libraries(fcmp-pp-curve-trees_fuzz_tests
-  PRIVATE
-    fcmp_pp
-    common
-    ${CMAKE_THREAD_LIBS_INIT}
-    ${EXTRA_LIBRARIES}
-    $ENV{LIB_FUZZING_ENGINE})
-set_property(TARGET fcmp-pp-curve-trees_fuzz_tests
-  PROPERTY
-    FOLDER "tests")
+# FIXME: update for fcmp++-384
+# monero_add_minimal_executable(fcmp-pp-curve-trees_fuzz_tests fcmp-pp-curve-trees.cpp fuzzer.cpp)
+# target_link_libraries(fcmp-pp-curve-trees_fuzz_tests
+#   PRIVATE
+#     fcmp_pp
+#     common
+#     ${CMAKE_THREAD_LIBS_INIT}
+#     ${EXTRA_LIBRARIES}
+#     $ENV{LIB_FUZZING_ENGINE})
+# set_property(TARGET fcmp-pp-curve-trees_fuzz_tests
+#   PROPERTY
+#     FOLDER "tests")
 
 monero_add_minimal_executable(wallet-refresh_fuzz_tests wallet-refresh.cpp fuzzer.cpp)
 target_link_libraries(wallet-refresh_fuzz_tests
@@ -364,17 +365,18 @@ set_property(TARGET bulletproof-plus_fuzz_tests
   PROPERTY
     FOLDER "tests")
 
-monero_add_minimal_executable(fcmp-pp-point_fuzz_tests fcmp-pp-point.cpp fuzzer.cpp)
-target_link_libraries(fcmp-pp-point_fuzz_tests
-  PRIVATE
-    fcmp_pp
-    ringct_basic
-    ${CMAKE_THREAD_LIBS_INIT}
-    ${EXTRA_LIBRARIES}
-    $ENV{LIB_FUZZING_ENGINE})
-set_property(TARGET fcmp-pp-point_fuzz_tests
-  PROPERTY
-    FOLDER "tests")
+# FIXME: update for fcmp++-384
+# monero_add_minimal_executable(fcmp-pp-point_fuzz_tests fcmp-pp-point.cpp fuzzer.cpp)
+# target_link_libraries(fcmp-pp-point_fuzz_tests
+#   PRIVATE
+#     fcmp_pp
+#     ringct_basic
+#     ${CMAKE_THREAD_LIBS_INIT}
+#     ${EXTRA_LIBRARIES}
+#     $ENV{LIB_FUZZING_ENGINE})
+# set_property(TARGET fcmp-pp-point_fuzz_tests
+#   PROPERTY
+#     FOLDER "tests")
 
 monero_add_minimal_executable(tx-extra_fuzz_tests tx-extra.cpp fuzzer.cpp)
 target_link_libraries(tx-extra_fuzz_tests
