@@ -167,6 +167,14 @@ public:
     // Doesn't include the leaf layer.
     std::size_t n_layers(const uint64_t n_leaf_tuples) const;
 
+    // Get path indexes for the provided leaf tuple
+    // - Returns empty path indexes if leaf is not in the tree (if n_leaf_tuples <= leaf_tuple_idx)
+    PathIndexes get_path_indexes(const uint64_t n_leaf_tuples, const uint64_t leaf_tuple_idx) const;
+
+    // Get child chunk indexes for the provided leaf tuple
+    // - Returns empty if leaf is not in the tree (if n_leaf_tuples <= leaf_tuple_idx)
+    std::vector<uint64_t> get_child_chunk_indexes(const uint64_t n_leaf_tuples, const uint64_t leaf_tuple_idx) const;
+
     // Decompress the compressed points from the provided tree edge
     LastHashes tree_edge_to_last_hashes(const std::vector<crypto::ec_point_384> &tree_edge) const;
 

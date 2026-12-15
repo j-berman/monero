@@ -364,6 +364,52 @@ namespace cryptonote
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------------
+  static bool set_init_tree_sync_data(const uint64_t init_block_idx, const crypto::hash &init_hash, const core &m_core, COMMAND_RPC_GET_BLOCKS_FAST::init_tree_sync_data_t &init_tree_sync_data)
+  {
+    db_rtxn_guard txn_guard(&m_core.get_blockchain_storage().get_db());
+
+    CHECK_AND_ASSERT_MES(m_core.get_blockchain_storage().get_db().height() > init_block_idx, false,
+      "set_init_tree_sync_data: init_block_idx expected less than current chain height");
+    CHECK_AND_ASSERT_MES(m_core.get_blockchain_storage().get_db().get_block_hash_from_height(init_block_idx) == init_hash, false,
+      "set_init_tree_sync_data: mismatched init_hash to init_block_idx");
+
+    init_tree_sync_data = COMMAND_RPC_GET_BLOCKS_FAST::init_tree_sync_data_t{};
+    init_tree_sync_data.init_block_idx = init_block_idx;
+    init_tree_sync_data.init_block_hash = init_hash;
+
+    // This is the block the wallet will start syncing from and getting newly created outputs from
+    const uint64_t sync_start_idx = init_block_idx + 1;
+
+    // Don't need tree data from coinbase fork
+    if (sync_start_idx < m_core.get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS))
+      return true;
+
+    // 1a. Coinbase FCMP++ outputs created between blocks [sync_start_idx-59, init_block_idx] inclusive
+    // 1b. Normal FCMP++ outputs created between blocks [sync_start_idx-9, init_block_idx] inclusive
+    auto outs_by_last_locked_block = m_core.get_blockchain_storage().get_recent_locked_outputs(sync_start_idx);
+
+    // 2. Place into the res vec
+    auto &locked_outputs = init_tree_sync_data.locked_outputs;
+    locked_outputs.reserve(outs_by_last_locked_block.size());
+    for (auto &o_pair : outs_by_last_locked_block)
+    {
+      locked_outputs.push_back({ o_pair.first, std::move(o_pair.second) });
+    }
+
+    // 3. Sort locked outputs by last locked block
+    std::sort(locked_outputs.begin(), locked_outputs.end(),
+        [](const COMMAND_RPC_GET_BLOCKS_FAST::locked_outputs_t &a, const COMMAND_RPC_GET_BLOCKS_FAST::locked_outputs_t &b)
+            { return a.last_locked_block < b.last_locked_block; });
+
+    // 4. N leaf tuples and last chunk at each layer of the tree when init_block_idx was the last block in the chain
+    auto last_path = m_core.get_blockchain_storage().get_db().get_last_path(init_block_idx);
+    init_tree_sync_data.n_leaf_tuples = last_path.first;
+    init_tree_sync_data.last_path = std::move(last_path.second);
+
+    MDEBUG("Set init tree sync data, blk " << init_tree_sync_data.init_block_idx << " , hash " << init_tree_sync_data.init_block_hash);
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
   bool core_rpc_server::handle_get_blocks(const COMMAND_RPC_GET_BLOCKS_FAST::request& req, COMMAND_RPC_GET_BLOCKS_FAST::response& res, const connection_context *ctx)
   {
     // quick check for noop
@@ -379,6 +425,14 @@ namespace cryptonote
         res.start_height = 0;
         res.current_height = last_block_height + 1;
         res.top_block_hash = last_block_hash;
+
+        // Get the data necessary to start syncing the tree from the current tip
+        if (req.init_tree_sync && !set_init_tree_sync_data(last_block_height, last_block_hash, m_core, res.init_tree_sync_data))
+        {
+          res.status = "Failed";
+          return true;
+        }
+
         res.status = CORE_RPC_STATUS_OK;
         return true;
       }
@@ -399,6 +453,7 @@ namespace cryptonote
     size_t ntxes = 0;
     res.blocks.reserve(bs.size());
     res.output_indices.reserve(bs.size());
+    uint64_t cur_height = res.start_height;
     for(auto& bd: bs)
     {
       res.blocks.resize(res.blocks.size()+1);
@@ -417,8 +472,9 @@ namespace cryptonote
         cumul_block_data_size += res.blocks.back().txs.back().blob.size();
       }
 
+      const bool may_have_fcmp_pp_outputs = cur_height >= m_core.get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS);
       const size_t n_txes_to_lookup = bd.second.size() + (req.no_miner_tx ? 0 : 1);
-      if (n_txes_to_lookup > 0)
+      if (n_txes_to_lookup > 0 && !may_have_fcmp_pp_outputs)
       {
         std::vector<std::vector<uint64_t>> indices;
         bool r = m_core.get_tx_outputs_gindexs(req.no_miner_tx ? std::get<0>(bd.second.front()) : bd.first.second, n_txes_to_lookup, indices);
@@ -433,6 +489,39 @@ namespace cryptonote
         for (size_t i = 0; i < indices.size(); ++i)
           res.output_indices.back().indices.push_back({std::move(indices[i])});
       }
+      else if (n_txes_to_lookup > 0 && may_have_fcmp_pp_outputs)
+      {
+        // At this point, the coinbases are all FCMP++ outputs, so none have gindexes. But the default txs may. So we
+        // check each one individually to see if it's in the db first, which is a bit slower db wise, but shouldn't
+        // matter too much after a time as most start using FCMP++. If not in the db, it's an FCMP++ tx and should not
+        // have gindexes.
+        size_t legacy_n_txes_to_lookup = 0;
+        crypto::hash first_legacy_hash = crypto::null_hash;
+        for (auto i = bd.second.begin(); i != bd.second.end(); ++i)
+        {
+          uint64_t tx_index;
+          if (!m_core.get_blockchain_storage().get_db().tx_exists(std::get<0>(*i), tx_index))
+            return false;
+          if (!m_core.get_blockchain_storage().get_db().has_tx_amount_output_indices(tx_index))
+            continue; // EXPECT FCMP++ tx
+          if (legacy_n_txes_to_lookup == 0)
+            first_legacy_hash = std::get<0>(*i);
+          ++legacy_n_txes_to_lookup;
+        }
+
+        if (legacy_n_txes_to_lookup > 0)
+        {
+          std::vector<std::vector<uint64_t>> indices;
+          if (!m_core.get_tx_outputs_gindexs(first_legacy_hash, legacy_n_txes_to_lookup, indices))
+            return false;
+          if (indices.size() != legacy_n_txes_to_lookup)
+            return false;
+          for (size_t i = 0; i < indices.size(); ++i)
+            res.output_indices.back().indices.push_back({std::move(indices[i])});
+        }
+      }
+
+      ++cur_height;
     }
     MDEBUG("on_get_blocks: " << bs.size() << " blocks, " << ntxes << " txes, size " << cumul_block_data_size);
 
@@ -519,6 +608,32 @@ namespace cryptonote
       res.pool_info_extent = incremental
         ? COMMAND_RPC_GET_BLOCKS_FAST::INCREMENTAL
         : COMMAND_RPC_GET_BLOCKS_FAST::FULL;
+    }
+
+    if (req.init_tree_sync && res.init_tree_sync_data.init_block_hash == crypto::null_hash)
+    {
+      // Get the first hash in the result
+      if (res.blocks.empty())
+      {
+        res.status = "Failed";
+        return true;
+      }
+
+      block b;
+      if(!parse_and_validate_block_from_blob(res.blocks.front().block, b))
+      {
+        res.status = "Failed";
+        return true;
+      }
+
+      // Get the data necessary to start syncing the tree from the first returned block
+      const uint64_t init_block_idx = res.start_height == 0 ? 0 : (res.start_height - 1);
+      const crypto::hash init_block_hash = res.start_height == 0 ? get_block_hash(b) : b.prev_id;
+      if (!set_init_tree_sync_data(init_block_idx, init_block_hash, m_core, res.init_tree_sync_data))
+      {
+        res.status = "Failed";
+        return true;
+      }
     }
 
     res.status = CORE_RPC_STATUS_OK;

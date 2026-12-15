@@ -2002,6 +2002,13 @@ namespace cryptonote
     return block_included_in_chain + (CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE - 1);
   }
   //---------------------------------------------------------------
+  uint64_t reverse_default_last_locked_block_index(const uint64_t last_locked_block_index)
+  {
+    CHECK_AND_ASSERT_THROW_MES(last_locked_block_index + 1 >= CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE,
+      "last locked block index is too low");
+    return last_locked_block_index - (CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE - 1);
+  }
+  //---------------------------------------------------------------
   uint64_t get_coinbase_last_locked_block_index(const uint64_t block_included_in_chain)
   {
     static_assert(CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW > 0, "unexpected coinbase spendable age");

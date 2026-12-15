@@ -691,6 +691,8 @@ private:
    */
   virtual void del_tree_meta(const uint64_t block_idx) = 0;
 
+  virtual fcmp_pp::CompressedPath get_path(const fcmp_pp::PathIndexes &path_indexes) const = 0;
+
   /*********************************************************************
    * private concrete members
    *********************************************************************/
@@ -1703,6 +1705,8 @@ public:
    */
   virtual std::vector<std::vector<uint64_t>> get_tx_amount_output_indices(const uint64_t tx_id, size_t n_txes = 1) const = 0;
 
+  virtual bool has_tx_amount_output_indices(const uint64_t tx_id) const = 0;
+
   /**
    * @brief check if a key image is stored as spent
    *
@@ -2026,6 +2030,8 @@ public:
    */
   virtual uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point_384 &tree_root_out) const = 0;
 
+  std::pair<uint64_t, fcmp_pp::CompressedPath> get_last_path(const uint64_t block_idx) const;
+
   //
   // Hard fork related storage
   //
@@ -2107,22 +2113,14 @@ public:
 
 };  // class BlockchainDB
 
-class db_txn_guard
+class db_rtxn_guard
 {
 public:
-  db_txn_guard(BlockchainDB *db, bool readonly): db(db), readonly(readonly), active(false)
+  db_rtxn_guard(const BlockchainDB *db): db(db), active(false)
   {
-    if (readonly)
-    {
-      active = db->block_rtxn_start();
-    }
-    else
-    {
-      db->block_wtxn_start();
-      active = true;
-    }
+    active = db->block_rtxn_start();
   }
-  virtual ~db_txn_guard()
+  virtual ~db_rtxn_guard()
   {
     stop();
   }
@@ -2130,30 +2128,51 @@ public:
   {
     if (active)
     {
-      if (readonly)
-        db->block_rtxn_stop();
-      else
-        db->block_wtxn_stop();
+      db->block_rtxn_stop();
       active = false;
     }
   }
   void abort()
   {
-    if (readonly)
-      db->block_rtxn_abort();
-    else
-      db->block_wtxn_abort();
+    db->block_rtxn_abort();
+    active = false;
+  }
+
+private:
+  const BlockchainDB *db;
+  bool active;
+};
+
+class db_wtxn_guard
+{
+public:
+  db_wtxn_guard(BlockchainDB *db): db(db), active(false)
+  {
+    db->block_wtxn_start();
+    active = true;
+  }
+  virtual ~db_wtxn_guard()
+  {
+    stop();
+  }
+  void stop()
+  {
+    if (active)
+    {
+      db->block_wtxn_stop();
+      active = false;
+    }
+  }
+  void abort()
+  {
+    db->block_wtxn_abort();
     active = false;
   }
 
 private:
   BlockchainDB *db;
-  bool readonly;
   bool active;
 };
-
-class db_rtxn_guard: public db_txn_guard { public: db_rtxn_guard(BlockchainDB *db): db_txn_guard(db, true) {} };
-class db_wtxn_guard: public db_txn_guard { public: db_wtxn_guard(BlockchainDB *db): db_txn_guard(db, false) {} };
 
 BlockchainDB *new_db();
 

@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstring>
 #include <memory>
 #include <type_traits>
@@ -37,6 +38,7 @@
 
 #include "crypto/crypto.h"
 #include "fcmp_pp_rust/fcmp++.h"
+#include "serialization/keyvalue_serialization.h"
 
 
 namespace fcmp_pp
@@ -130,6 +132,72 @@ static_assert(sizeof(FcmpPpOutput) == (48+48), "sizeof FcmpPpOutput unexpected")
 static_assert(std::has_unique_object_representations_v<FcmpPpOutput>);
 static_assert(std::is_trivially_copyable_v<FcmpPpOutput>);
 
+// Useful for key-value serialization of multiple unified outputs
+struct FcmpPpOutputs final
+{
+    std::vector<crypto::ec_point_384> output_pubkeys;
+    std::vector<crypto::ec_point_384> commitments;
+
+    FcmpPpOutputs() = default;
+
+    bool operator==(const FcmpPpOutputs &other) const
+    {
+        return output_pubkeys == other.output_pubkeys
+            && commitments == other.commitments;
+    }
+
+    bool size_check() const
+    {
+        return output_pubkeys.size() == commitments.size();
+    }
+
+    std::size_t size() const
+    {
+        assert(size_check());
+        return output_pubkeys.size();
+    };
+
+    std::size_t empty() const
+    {
+        assert(size_check());
+        return output_pubkeys.empty();
+    };
+
+    FcmpPpOutputs(const std::vector<FcmpPpOutput> &outs)
+    {
+        output_pubkeys.reserve(outs.size());
+        commitments.reserve(outs.size());
+        for (const auto &o : outs)
+        {
+            output_pubkeys.push_back(o.output_pubkey);
+            commitments.push_back(o.commitment);
+        }
+    }
+
+    std::vector<FcmpPpOutput> to_outputs_vec() const
+    {
+        assert(size_check());
+        if (!size_check())
+            return {};
+        std::vector<FcmpPpOutput> outputs;
+        outputs.reserve(output_pubkeys.size());
+        for (std::size_t i = 0; i < output_pubkeys.size(); ++i)
+        {
+            outputs.emplace_back(FcmpPpOutput{
+                .output_pubkey = output_pubkeys.at(i),
+                .commitment    = commitments.at(i)
+            });
+        }
+        return outputs;
+    };
+
+    BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_CONTAINER_POD_AS_BLOB(output_pubkeys)
+        KV_SERIALIZE_CONTAINER_POD_AS_BLOB(commitments)
+        if (!size_check()) return false;
+    END_KV_SERIALIZE_MAP()
+};
+
 using FcmpPpOutsByLastLockedBlock = std::unordered_map<uint64_t, std::vector<FcmpPpOutput>>;
 
 // Contiguous leaves in the tree, starting at a specified start_idx in the leaf layer
@@ -158,6 +226,47 @@ struct CompressedTreeExtension final
 {
     ContiguousLeaves leaves;
     std::vector<CompressedLayerExtension> layer_extensions;
+};
+
+// A chunk in the tree
+struct CompressedChunk final
+{
+    std::vector<crypto::ec_point_384> elems;
+
+    bool operator==(const CompressedChunk &other) const { return elems == other.elems; }
+
+    // TODO: move to fcmp_pp_serialization.h
+    BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_CONTAINER_POD_AS_BLOB(elems)
+    END_KV_SERIALIZE_MAP()
+};
+
+// A path in the tree
+struct CompressedPath final
+{
+    FcmpPpOutputs leaves;
+    std::vector<CompressedChunk> layer_chunks;
+
+    bool operator==(const CompressedPath &other) const
+    {return leaves == other.leaves && layer_chunks == other.layer_chunks;}
+
+    // TODO: move to fcmp_pp_serialization.h
+    BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE(leaves)
+        KV_SERIALIZE(layer_chunks)
+    END_KV_SERIALIZE_MAP()
+};
+
+// The indexes in the tree of a leaf's path elems containing whole chunks at each layer
+// - leaf_range refers to a complete chunk of leaves
+struct PathIndexes final
+{
+    using StartIdx = uint64_t;
+    using EndIdxExclusive = uint64_t;
+    using Range = std::pair<StartIdx, EndIdxExclusive>;
+
+    Range leaf_range;
+    std::vector<Range> layers;
 };
 //----------------------------------------------------------------------------------------------------------------------
 //   FCMP++ prove/verify types

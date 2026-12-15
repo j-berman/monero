@@ -605,8 +605,15 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
     recalculate_difficulties(difficulty_recalc_height);
   }
 
+  if (m_db->is_read_only())
   {
-    db_txn_guard txn_guard(m_db, m_db->is_read_only());
+    db_rtxn_guard txn_guard(m_db);
+    if (!update_next_cumulative_weight_limit())
+      return false;
+  }
+  else
+  {
+    db_wtxn_guard txn_guard(m_db);
     if (!update_next_cumulative_weight_limit())
       return false;
   }
@@ -2570,6 +2577,84 @@ bool Blockchain::get_output_distribution(uint64_t amount, uint64_t from_height, 
   {
     return m_db->get_output_distribution(amount, start_height, to_height, distribution, base);
   }
+}
+//------------------------------------------------------------------
+std::unordered_map<uint64_t, std::vector<fcmp_pp::FcmpPpOutput>> Blockchain::get_recent_locked_outputs(uint64_t as_of_block_idx) const
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+
+  db_rtxn_guard rtxn_guard(m_db);
+
+  std::unordered_map<uint64_t, std::vector<fcmp_pp::FcmpPpOutput>> outs;
+
+  if (as_of_block_idx == 0)
+    return outs;
+  const uint64_t height = m_db->height();
+  if (height == 0)
+    return outs;
+
+  const uint64_t fcmp_tree_start_idx = m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_COINBASE_FCMP_PLUS_PLUS);
+
+  // Get the starting block for coinbase txs
+  const uint64_t coinbase_start_idx = (as_of_block_idx + 1) < CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW
+    ? 0
+    : std::max<uint64_t>(cryptonote::reverse_coinbase_last_locked_block_index(as_of_block_idx), fcmp_tree_start_idx);
+
+  // Get the starting block for default txs
+  const uint64_t normal_start_idx = (as_of_block_idx + 1) < CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE
+    ? 0
+    : std::max<uint64_t>(cryptonote::reverse_default_last_locked_block_index(as_of_block_idx), fcmp_tree_start_idx);
+
+  const uint64_t end_blk_idx = std::min(height - 1, as_of_block_idx - 1);
+  if (coinbase_start_idx > end_blk_idx)
+    return outs;
+
+  const auto get_outs_from_block = [this, &outs, normal_start_idx](uint64_t b_idx, const crypto::hash, const block &b) -> bool
+  {
+    // Add coinbase outputs
+    const uint64_t coinbase_last_locked_block = cryptonote::get_coinbase_last_locked_block_index(b_idx);
+    for (const auto &o : b.miner_tx.vout)
+    {
+      if (o.target.type() != typeid(txout_to_fcmp_pp_v1))
+        continue;
+      CHECK_AND_ASSERT_THROW_MES(false, "Implement zero commit for fcmp++-384");
+      static_assert(MAX_HF_VERSION == 16, "Unexpected max hf version");
+      // fcmp_pp::FcmpPpOutput fcmp_pp_output{
+      //     .output_pubkey = output_pubkey_384_cref(o.target),
+      //     .commitment = rct::zeroCommitVartime(o.amount)
+      //   };
+      // outs[coinbase_last_locked_block].emplace_back(std::move(fcmp_pp_output));
+    }
+
+    if (normal_start_idx > b_idx)
+      return true;
+
+    // Add normal outputs
+    const uint64_t default_last_locked_block = cryptonote::get_default_last_locked_block_index(b_idx);
+    for (const auto &tx_hash : b.tx_hashes)
+    {
+      cryptonote::transaction tx;
+      CHECK_AND_ASSERT_THROW_MES(m_db->get_pruned_tx(tx_hash, tx), "get_recent_locked_outputs: failed to get pruned tx");
+      for (std::size_t i = 0; i < tx.vout.size(); ++i)
+      {
+        const auto &o = tx.vout[i];
+        if (o.target.type() != typeid(txout_to_fcmp_pp_v1))
+          continue;
+        fcmp_pp::FcmpPpOutput fcmp_pp_output{
+            .output_pubkey = output_pubkey_384_cref(o.target),
+            .commitment    = tx.rct_signatures.fcmpPpCommitments.at(i)
+          };
+        outs[default_last_locked_block].emplace_back(std::move(fcmp_pp_output));
+      }
+    }
+
+    return true;
+  };
+
+  m_db->for_blocks_range(coinbase_start_idx, end_blk_idx, get_outs_from_block);
+
+  return outs;
 }
 //------------------------------------------------------------------
 // This function takes a list of block hashes from another node

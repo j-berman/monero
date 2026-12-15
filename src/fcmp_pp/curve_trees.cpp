@@ -778,6 +778,94 @@ std::size_t CurveTrees<C1, C2>::n_layers(const uint64_t n_leaf_tuples) const
 template std::size_t CurveTrees<Selene, Helios>::n_layers(const uint64_t n_leaf_tuples) const;
 //----------------------------------------------------------------------------------------------------------------------
 template<typename C1, typename C2>
+PathIndexes CurveTrees<C1, C2>::get_path_indexes(const uint64_t n_leaf_tuples, const uint64_t leaf_tuple_idx) const
+{
+    PathIndexes path_indexes_out;
+
+    MTRACE("Getting path indexes for leaf_tuple_idx: " << leaf_tuple_idx << " , n_leaf_tuples: " << n_leaf_tuples);
+
+    const auto child_chunk_indexes = this->get_child_chunk_indexes(n_leaf_tuples, leaf_tuple_idx);
+    if (child_chunk_indexes.empty())
+        return path_indexes_out;
+
+    const auto n_elems_per_layer = this->n_elems_per_layer(n_leaf_tuples);
+    CHECK_AND_ASSERT_THROW_MES(child_chunk_indexes.size() == (n_elems_per_layer.size() + 1),
+        "size mismatch n elems per layer <> child_chunk_indexes");
+
+    // Set the leaf range
+    {
+        const std::size_t parent_chunk_width = m_c1_width;
+
+        const uint64_t n_children = n_leaf_tuples;
+        const uint64_t start_range = child_chunk_indexes.front() * parent_chunk_width;
+        const uint64_t end_range = std::min(n_children, start_range + parent_chunk_width);
+
+        path_indexes_out.leaf_range = { start_range, end_range };
+    }
+
+    // Set ranges on layers above
+    bool parent_is_c2 = true;
+    for (std::size_t i = 0; i < n_elems_per_layer.size(); ++i)
+    {
+        const std::size_t parent_chunk_width = parent_is_c2 ? m_c2_width : m_c1_width;
+
+        const uint64_t child_chunk_idx = child_chunk_indexes[i + 1];
+        const uint64_t n_children = n_elems_per_layer[i];
+
+        const uint64_t start_range = child_chunk_idx * parent_chunk_width;
+        const uint64_t end_range = std::min(n_children, start_range + parent_chunk_width);
+
+        MTRACE("start_range: "           << start_range
+            << " , end_range: "          << end_range
+            << " , parent_chunk_width: " << parent_chunk_width
+            << " , n_children: "         << n_children);
+
+        path_indexes_out.layers.emplace_back(PathIndexes::Range{start_range, end_range});
+
+        parent_is_c2 = !parent_is_c2;
+    }
+
+    return path_indexes_out;
+}
+
+// Explicit instantiation
+template PathIndexes CurveTrees<Selene, Helios>::get_path_indexes(const uint64_t n_leaf_tuples,
+    const uint64_t leaf_tuple_idx) const;
+//----------------------------------------------------------------------------------------------------------------------
+template<typename C1, typename C2>
+std::vector<uint64_t> CurveTrees<C1, C2>::get_child_chunk_indexes(const uint64_t n_leaf_tuples,
+    const uint64_t leaf_tuple_idx) const
+{
+    std::vector<uint64_t> child_chunk_indexes_out;
+    if (n_leaf_tuples <= leaf_tuple_idx)
+        return child_chunk_indexes_out;
+
+    const std::size_t n_layers = this->n_layers(n_leaf_tuples);
+
+    bool parent_is_c1 = true;
+    uint64_t child_idx = leaf_tuple_idx;
+    for (std::size_t i = 0; i < n_layers; ++i)
+    {
+        const std::size_t parent_chunk_width = parent_is_c1 ? m_c1_width : m_c2_width;
+        const uint64_t child_chunk_idx = child_idx / parent_chunk_width;
+
+        child_chunk_indexes_out.push_back(child_chunk_idx);
+
+        child_idx = child_chunk_idx;
+        parent_is_c1 = !parent_is_c1;
+    }
+
+    // Add a 0 for the root (it's its layer above's 0-index child)
+    child_chunk_indexes_out.push_back(0);
+
+    return child_chunk_indexes_out;
+}
+
+// Explicit instantiation
+template std::vector<uint64_t> CurveTrees<Selene, Helios>::get_child_chunk_indexes(const uint64_t n_leaf_tuples,
+    const uint64_t leaf_tuple_idx) const;
+//----------------------------------------------------------------------------------------------------------------------
+template<typename C1, typename C2>
 typename CurveTrees<C1, C2>::LastHashes CurveTrees<C1, C2>::tree_edge_to_last_hashes(
     const std::vector<crypto::ec_point_384> &tree_edge) const
 {

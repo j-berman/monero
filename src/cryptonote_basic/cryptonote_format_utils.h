@@ -302,6 +302,7 @@ namespace cryptonote
   crypto::secret_key decrypt_key(crypto::secret_key key, const epee::wipeable_string &passphrase);
 
   uint64_t get_default_last_locked_block_index(const uint64_t block_included_in_chain);
+  uint64_t reverse_default_last_locked_block_index(const uint64_t last_locked_block_index);
   uint64_t get_coinbase_last_locked_block_index(const uint64_t block_included_in_chain);
   uint64_t reverse_coinbase_last_locked_block_index(const uint64_t last_locked_block_index);
   // Returns the last locked block index for the provided unlock_time using rules applied at the FCMP++ fork.

@@ -303,6 +303,8 @@ public:
 
   std::vector<std::vector<uint64_t>> get_tx_amount_output_indices(const uint64_t tx_id, size_t n_txes) const override;
 
+  bool has_tx_amount_output_indices(const uint64_t tx_id) const override;
+
   template<typename T>
   bool has_key_image_template(const T& img) const;
   bool has_key_image(const crypto::key_image& img) const override { return has_key_image_template(img); };
@@ -484,6 +486,8 @@ private:
   uint64_t get_tree_block_idx() const override;
 
   std::vector<crypto::ec_point_384> get_tree_edge(uint64_t block_id) const override;
+
+  fcmp_pp::CompressedPath get_path(const fcmp_pp::PathIndexes &path_indexes) const override;
 
   void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) override;
 

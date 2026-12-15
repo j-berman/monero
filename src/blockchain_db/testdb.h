@@ -112,6 +112,7 @@ public:
   virtual void get_output_key(const epee::span<const uint64_t> &amounts, const std::vector<uint64_t> &offsets, std::vector<cryptonote::output_data_t> &outputs, bool allow_partial = false) const override {}
   virtual bool can_thread_bulk_indices() const override { return false; }
   virtual std::vector<std::vector<uint64_t>> get_tx_amount_output_indices(const uint64_t tx_index, size_t n_txes) const override { return std::vector<std::vector<uint64_t>>(); }
+  virtual bool has_tx_amount_output_indices(const uint64_t tx_id) const override { return false; }
   virtual bool has_key_image(const crypto::key_image& img) const override { return false; }
   virtual bool has_key_image(const crypto::key_image_384& img) const override { return false; }
   virtual std::vector<bool> has_key_images(const epee::span<const crypto::key_image> img) const override { return {}; }
@@ -140,6 +141,7 @@ public:
   virtual std::vector<crypto::ec_point_384> get_tree_edge(uint64_t block_id) const override { return {}; };
   virtual void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point_384> &tree_edge) override {};
   virtual void del_tree_meta(const uint64_t block_idx) override {};
+  virtual fcmp_pp::CompressedPath get_path(const fcmp_pp::PathIndexes &path_indexes) const override { return fcmp_pp::CompressedPath{}; };
 
   virtual bool for_blocks_range(const uint64_t&, const uint64_t&, std::function<bool(uint64_t, const crypto::hash&, const cryptonote::block&)>) const override { return true; }
   virtual bool for_all_block_info(uint64_t, uint64_t, const std::function<bool(uint64_t, const crypto::hash&, uint64_t)> &f) const override { return true; }

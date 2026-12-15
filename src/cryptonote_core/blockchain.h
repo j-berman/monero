@@ -619,6 +619,20 @@ namespace cryptonote
     bool get_tx_outputs_gindexs(const crypto::hash& tx_id, size_t n_txes, std::vector<std::vector<uint64_t>>& indexs) const;
 
     /**
+     * @brief returns recently created FCMP++ locked outputs
+     *
+     * Returns:
+     * - coinbase outputs created between [end_block_idx - (CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW-1)]
+     * - normal outputs created between [end_block_idx - (CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE-1)]
+     * - the outputs are grouped by last locked block idx
+     *
+     * @param end_block_idx the terminating block (recently locked outputs created before this block)
+     *
+     * @return outputs grouped by last locked block idx
+     */
+    std::unordered_map<uint64_t, std::vector<fcmp_pp::FcmpPpOutput>> get_recent_locked_outputs(uint64_t as_of_block_idx) const;
+
+    /**
      * @brief stores the blockchain
      *
      * If Blockchain is handling storing of the blockchain (rather than BlockchainDB),

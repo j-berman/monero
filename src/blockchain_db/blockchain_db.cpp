@@ -519,6 +519,40 @@ void BlockchainDB::trim_tree(const uint64_t new_n_leaf_tuples, const uint64_t tr
   this->trim_layers(new_n_leaf_tuples, new_n_elems_per_layer, new_tree_edge, new_root_layer_idx);
 }
 
+std::pair<uint64_t, fcmp_pp::CompressedPath> BlockchainDB::get_last_path(const uint64_t block_idx) const
+{
+  LOG_PRINT_L3("BlockchainDB::" << __func__);
+
+  db_rtxn_guard rtxn_guard(this);
+
+  const uint64_t first_tree_block = m_hardfork->get_earliest_ideal_height_for_version(HF_VERSION_FCMP_PLUS_PLUS);
+  if (block_idx < first_tree_block)
+    return { 0, {} };
+
+  // See how many leaves were in the tree at the given block
+  const uint64_t block_n_leaf_tuples = this->get_block_n_leaf_tuples(block_idx);
+  if (block_n_leaf_tuples == 0)
+    return { 0, {} };
+
+  // Get path elems from the block's last path (gets *current* path elem state)
+  const auto last_path_indexes = m_curve_trees->get_path_indexes(block_n_leaf_tuples, block_n_leaf_tuples - 1);
+  auto path = this->get_path(last_path_indexes);
+
+  // See what the last hashes at every layer for the provided block were (gets *old* path elem state)
+  const std::vector<crypto::ec_point_384> tree_edge = this->get_tree_edge(block_idx);
+  CHECK_AND_ASSERT_THROW_MES(tree_edge.size(), "get_last_path: empty tree edge");
+  CHECK_AND_ASSERT_THROW_MES(tree_edge.size() == path.layer_chunks.size(), "get_last_path: mismatched tree edge size to path layer chunks");
+
+  // Use tree edge at the provided block to set the last hash for each layer (so path state reflects old state)
+  for (std::size_t i = 0; i < path.layer_chunks.size(); ++i)
+  {
+    CHECK_AND_ASSERT_THROW_MES(path.layer_chunks[i].elems.size(), "get_last_path: empty path");
+    path.layer_chunks[i].elems.back() = tree_edge[i];
+  }
+
+  return { block_n_leaf_tuples, path };
+}
+
 void BlockchainDB::set_hard_fork(HardFork* hf)
 {
   m_hardfork = hf;

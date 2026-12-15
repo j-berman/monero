@@ -1980,6 +1980,88 @@ void BlockchainLMDB::trim_layer(const uint64_t new_n_elems_in_layer, const uint6
   }
 }
 
+fcmp_pp::CompressedPath BlockchainLMDB::get_path(const fcmp_pp::PathIndexes &path_indexes) const
+{
+  LOG_PRINT_L3("BlockchainLMDB::" << __func__);
+  check_open();
+
+  TXN_PREFIX_RDONLY();
+  RCURSOR(leaves)
+  RCURSOR(layers)
+
+  fcmp_pp::CompressedPath path_bytes;
+
+  auto &leaves_out = path_bytes.leaves;
+  auto &layer_chunks_out = path_bytes.layer_chunks;
+
+  // Get the leaves
+  // TODO: separate function for leaves
+  {
+    if (path_indexes.leaf_range.second > path_indexes.leaf_range.first)
+    {
+      std::vector<fcmp_pp::FcmpPpOutput> fcmp_pp_outputs;
+      fcmp_pp_outputs.reserve(path_indexes.leaf_range.second - path_indexes.leaf_range.first);
+
+      uint64_t idx = path_indexes.leaf_range.first;
+
+      MDB_val k = zerokval;
+      MDB_val_copy<uint64_t> v(idx);
+
+      MDB_cursor_op leaf_op = MDB_GET_BOTH;
+      do
+      {
+        int result = mdb_cursor_get(m_cur_leaves, &k, &v, leaf_op);
+        leaf_op = MDB_NEXT;
+        if (result == MDB_NOTFOUND)
+          throw0(DB_ERROR("leaf not found")); // TODO: specific error type instead of DB_ERROR
+        if (result != MDB_SUCCESS)
+          throw0(DB_ERROR(lmdb_error("Failed to get leaf: ", result).c_str()));
+
+        auto *db_leaf = (mdb_leaf *)v.mv_data;
+        fcmp_pp_outputs.emplace_back(std::move(db_leaf->fcmp_pp_output));
+
+        ++idx;
+      }
+      while (idx < path_indexes.leaf_range.second);
+
+      leaves_out = fcmp_pp::FcmpPpOutputs(fcmp_pp_outputs);
+    }
+  }
+
+  // Traverse the tree layer-by-layer starting at the layer closest to leaf layer
+  // TODO: separate function for layers
+  std::size_t layer_idx = 0;
+  for (const auto &layer_idx_range : path_indexes.layers)
+  {
+    fcmp_pp::CompressedChunk chunk;
+
+    MDB_val_copy<uint64_t> k(layer_idx);
+    MDB_val_set(v, layer_idx_range.first);
+    MDB_cursor_op op = MDB_GET_BOTH;
+    for (std::size_t i = layer_idx_range.first; i < layer_idx_range.second; ++i)
+    {
+      MTRACE("Getting child at layer_idx: " << layer_idx << " , idx: " << i);
+
+      int result = mdb_cursor_get(m_cur_layers, &k, &v, op);
+      op = MDB_NEXT_DUP;
+      if (result == MDB_NOTFOUND)
+        throw0(DB_ERROR("layer elem not found")); // TODO: specific error type instead of DB_ERROR
+      if (result != MDB_SUCCESS)
+        throw0(DB_ERROR(lmdb_error("Failed to get layer elem: ", result).c_str()));
+
+      auto *lv = (layer_val *)v.mv_data;
+      chunk.elems.emplace_back(std::move(lv->child_chunk_hash));
+    }
+
+    layer_chunks_out.emplace_back(std::move(chunk));
+    ++layer_idx;
+  }
+
+  TXN_POSTFIX_RDONLY();
+
+  return path_bytes;
+}
+
 BlockchainLMDB::~BlockchainLMDB()
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
@@ -4357,6 +4439,25 @@ std::vector<std::vector<uint64_t>> BlockchainLMDB::get_tx_amount_output_indices(
 
   TXN_POSTFIX_RDONLY();
   return amount_output_indices_set;
+}
+
+bool BlockchainLMDB::has_tx_amount_output_indices(const uint64_t tx_id) const
+{
+  LOG_PRINT_L3("BlockchainLMDB::" << __func__);
+
+  check_open();
+
+  TXN_PREFIX_RDONLY();
+  RCURSOR(tx_outputs);
+
+  MDB_val_set(k_tx_id, tx_id);
+  MDB_val v;
+  int result = mdb_cursor_get(m_cur_tx_outputs, &k_tx_id, &v, MDB_SET);
+  if (result != MDB_SUCCESS && result != MDB_NOTFOUND)
+    throw0(DB_ERROR(lmdb_error("Failed to check if tx has amount output indices", result).c_str()));
+
+  TXN_POSTFIX_RDONLY();
+  return result == MDB_SUCCESS;
 }
 
 template<typename T>
