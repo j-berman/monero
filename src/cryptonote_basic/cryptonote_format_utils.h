@@ -317,6 +317,12 @@ namespace cryptonote
     std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
     std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs);
 
+  bool fcmp_pp_outputs(const cryptonote::transaction &miner_tx,
+    const std::vector<transaction> &txs,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs);
+
   inline bool output_checked_for_torsion(const cryptonote::txout_target_v &tx_out)
   {
     struct tx_out_visitor

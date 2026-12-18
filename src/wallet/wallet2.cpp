@@ -63,6 +63,7 @@ using namespace epee;
 #include "rpc/core_rpc_server_error_codes.h"
 #include "misc_language.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
+#include "cryptonote_core/tx_verification_utils.h"
 #include "multisig/multisig.h"
 #include "multisig/multisig_account.h"
 #include "multisig/multisig_kex_msg.h"
@@ -1328,9 +1329,12 @@ wallet2::wallet2(network_type nettype, uint64_t kdf_rounds, bool unattended, std
   m_export_format(ExportFormat::Binary),
   m_enable_multisig(false),
   m_pool_info_query_time(0),
+  m_secondary_pool_info_query_time(0),
   m_has_ever_refreshed_from_node(false),
   m_allow_mismatched_daemon_version(false),
-  m_polyseed(false)
+  m_polyseed(false),
+  m_curve_trees(fcmp_pp::curve_trees::curve_trees_v1()),
+  m_tree_cache(TreeCacheV1(m_curve_trees, m_max_reorg_depth))
 {
 }
 
@@ -1483,7 +1487,7 @@ bool wallet2::set_daemon(std::string daemon_address, boost::optional<epee::net_u
   {
     m_rpc_version = 0;
     m_node_rpc_proxy.invalidate();
-    m_pool_info_query_time = 0;
+    reset_pool_info_query_time();
   }
 
   {
@@ -1860,6 +1864,43 @@ wallet2::tx_entry_data wallet2::get_tx_entries(const std::unordered_set<crypto::
   return tx_entries;
 }
 //----------------------------------------------------------------------------------------------------
+static uint64_t get_top_synced_block(const hashchain &blockchain, crypto::hash &top_hash)
+{
+  THROW_WALLET_EXCEPTION_IF(blockchain.empty(), tools::error::wallet_internal_error, "blockchain is empty");
+
+  const uint64_t m_blockchain_top_block_idx = blockchain.size() - 1;
+  THROW_WALLET_EXCEPTION_IF(!blockchain.is_in_bounds(m_blockchain_top_block_idx), tools::error::wallet_internal_error,
+    "top block not in bounds");
+
+  top_hash = blockchain[m_blockchain_top_block_idx];
+  return m_blockchain_top_block_idx;
+}
+//----------------------------------------------------------------------------------------------------
+static void assert_top_block_match(const hashchain &blockchain, const tools::wallet2::TreeCacheV1 &tree_cache)
+{
+  if (blockchain.empty())
+  {
+    THROW_WALLET_EXCEPTION_IF(tree_cache.get_output_count() != 0, tools::error::wallet_internal_error,
+      "unexpected non-zero output count in tree sync");
+    return;
+  }
+
+  crypto::hash m_blockchain_top_hash;
+  const uint64_t m_blockchain_top_block_idx = get_top_synced_block(blockchain, m_blockchain_top_hash);
+
+  fcmp_pp::curve_trees::BlockMeta top_synced_block;
+  THROW_WALLET_EXCEPTION_IF(!tree_cache.get_top_block(top_synced_block), tools::error::wallet_internal_error,
+    "empty tree sync cache");
+
+  THROW_WALLET_EXCEPTION_IF(top_synced_block.blk_idx != m_blockchain_top_block_idx,
+    tools::error::wallet_internal_error, "m_blockchain <> m_tree_cache top block idx mismatch (m_blockchain_top_block_idx: "
+    + std::to_string(m_blockchain_top_block_idx) + " vs tree top idx: " + std::to_string(top_synced_block.blk_idx) + ")");
+  THROW_WALLET_EXCEPTION_IF(top_synced_block.blk_hash != m_blockchain_top_hash,
+    tools::error::wallet_internal_error,
+    "m_blockchain <> m_tree_cache top block hash mismatch (m_blockchain: " + string_tools::pod_to_hex(m_blockchain_top_hash) +
+    " vs tree top hash: " + string_tools::pod_to_hex(top_synced_block.blk_hash) + ")");
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::sort_scan_tx_entries(std::vector<process_tx_entry_t> &unsorted_tx_entries)
 {
   // If any txs we're scanning have the same height, then we need to request the
@@ -2054,11 +2095,12 @@ void wallet2::scan_tx(const std::unordered_set<crypto::hash> &txids)
     // and unintuitive privacy risk to the user
     THROW_WALLET_EXCEPTION_IF(!is_trusted_daemon() &&
       has_nonrequested_tx_at_height_or_above_requested(txs_to_scan.lowest_height, txids, m_transfers, m_payments, m_confirmed_txs),
-      error::wont_reprocess_recent_txs_via_untrusted_daemon
+      error::wont_reprocess_txs_via_untrusted_daemon
     );
 
     LOG_PRINT_L0("Re-processing wallet's existing txs (if any) starting from height " << txs_to_scan.lowest_height);
-    dbd = detach_blockchain(txs_to_scan.lowest_height);
+    auto output_tracker_cache = create_output_tracker_cache();
+    dbd = detach_blockchain(txs_to_scan.lowest_height, output_tracker_cache);
   }
   std::unordered_set<crypto::hash> tx_hashes_to_reprocess;
   tx_hashes_to_reprocess.reserve(dbd.detached_tx_hashes.size());
@@ -3168,6 +3210,15 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
     && height >= m_skip_to_height);
 }
 //----------------------------------------------------------------------------------------------------
+static void shrink_hashchain(const uint64_t m_max_reorg_depth, hashchain &hashchain_inout)
+{
+  const uint64_t hashchain_max_depth = std::max<uint64_t>(FIRST_REFRESH_GRANULARITY, m_max_reorg_depth);
+  // We use the max of either FIRST_REFRESH_GRANULARITY or m_max_reorg_depth because need to be able to handle both
+  // reorgs that deep AND first refresh that goes back at most FIRST_REFRESH_GRANULARITY blocks.
+  while ((hashchain_inout.offset() + hashchain_max_depth) < hashchain_inout.size())
+    hashchain_inout.pop_oldest();
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
   THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices.indices.size(), error::wallet_internal_error,
@@ -3210,12 +3261,11 @@ void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cry
     m_callback->on_new_block(height, b);
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::get_short_chain_history(std::list<crypto::hash>& ids, uint64_t granularity) const
+static void get_short_chain_history(const hashchain &m_blockchain, std::list<crypto::hash>& ids)
 {
   size_t i = 0;
   size_t current_multiplier = 1;
-  size_t blockchain_size = std::max((size_t)(m_blockchain.size() / granularity * granularity), m_blockchain.offset());
-  size_t sz = blockchain_size - m_blockchain.offset();
+  const size_t sz = m_blockchain.size() - m_blockchain.offset();
   if(!sz)
   {
     if(m_blockchain.size() > m_blockchain.offset())
@@ -3243,6 +3293,441 @@ void wallet2::get_short_chain_history(std::list<crypto::hash>& ids, uint64_t gra
     ids.push_back(m_blockchain[m_blockchain.offset()]);
   if(m_blockchain.offset())
     ids.push_back(m_blockchain.genesis());
+}
+//----------------------------------------------------------------------------------------------------
+struct TreeSyncStartParams
+{
+  uint64_t start_block_idx{0};
+  uint64_t start_parsed_block_i{0};
+  crypto::hash prev_block_hash;
+};
+
+struct FcmpPpBlockOutputs
+{
+  std::vector<fcmp_pp::FcmpPpOutputs> miner_outputs;
+  std::vector<fcmp_pp::FcmpPpOutputs> default_txs_outputs;
+};
+
+static void prepare_tree_state_change(const TreeSyncStartParams &tree_sync_start_params,
+    const std::vector<tools::wallet2::parsed_block> &parsed_blocks,
+    const tools::wallet2::TreeCacheV1 &tree_cache,
+    uint64_t &outs_by_last_locked_time_ms_inout,
+    uint64_t &sync_blocks_time_ms_inout,
+    std::vector<crypto::hash> &new_block_hashes_out,
+    fcmp_pp::curve_trees::TreeCacheV1::CacheStateChange &cache_state_change_out)
+{
+  TIME_MEASURE_START(sync_blocks_time);
+
+  new_block_hashes_out.clear();
+  cache_state_change_out = {};
+
+  const uint64_t sync_start_block_idx = tree_sync_start_params.start_block_idx;
+  const uint64_t start_parsed_block_i = tree_sync_start_params.start_parsed_block_i;
+  const crypto::hash &prev_block_hash = tree_sync_start_params.prev_block_hash;
+
+  THROW_WALLET_EXCEPTION_IF(start_parsed_block_i > sync_start_block_idx, error::wallet_internal_error, "high start_parsed_block_i");
+  THROW_WALLET_EXCEPTION_IF(start_parsed_block_i >= parsed_blocks.size(), error::wallet_internal_error, "high start_parsed_block_i");
+  const uint64_t n_new_blocks = parsed_blocks.size() - start_parsed_block_i;
+
+  THROW_WALLET_EXCEPTION_IF(sync_start_block_idx == 0, error::wallet_internal_error, "sync_start_block_idx must be > 0");
+
+  // Collect all outs from all blocks by last locked block
+  TIME_MEASURE_START(collecting_outs_by_last_locked_block);
+  std::unordered_map<uint64_t, crypto::ec_point_384> transparent_amount_commitments;
+  std::vector<fcmp_pp::curve_trees::OutsByLastLockedBlock> outs_by_block;
+
+  new_block_hashes_out.reserve(n_new_blocks);
+  outs_by_block.reserve(n_new_blocks);
+
+  for (size_t i = start_parsed_block_i; i < parsed_blocks.size(); ++i)
+  {
+    const uint64_t created_block_idx = sync_start_block_idx + (i - start_parsed_block_i);
+    THROW_WALLET_EXCEPTION_IF(created_block_idx != cryptonote::get_block_height(parsed_blocks[i].block), error::wallet_internal_error,
+      "prepare_tree_state_change: unexpected created_block_idx");
+    new_block_hashes_out.push_back(parsed_blocks[i].block.hash);
+
+    cryptonote::collect_fcmp_pp_coinbase_amount_commitments(parsed_blocks[i].block.miner_tx, transparent_amount_commitments);
+
+    std::vector<fcmp_pp::FcmpPpOutput> miner_outputs;
+    std::vector<fcmp_pp::FcmpPpOutput> default_txs_outputs;
+    const bool r = cryptonote::fcmp_pp_outputs(parsed_blocks[i].block.miner_tx,
+        parsed_blocks[i].txes,
+        transparent_amount_commitments,
+        miner_outputs,
+        default_txs_outputs
+      );
+    THROW_WALLET_EXCEPTION_IF(!r, error::wallet_internal_error, "prepare_tree_state_change: failed to collect FCMP++ outputs");
+
+    auto &outs = outs_by_block.emplace_back();
+    outs[cryptonote::get_coinbase_last_locked_block_index(created_block_idx)] = std::move(miner_outputs);
+    outs[cryptonote::get_default_last_locked_block_index(created_block_idx)] = std::move(default_txs_outputs);
+  }
+
+  TIME_MEASURE_FINISH(collecting_outs_by_last_locked_block);
+
+  // Get a tree extension with the outputs that will unlock in this chunk of blocks
+  tree_cache.prepare_to_grow_cache(sync_start_block_idx,
+    prev_block_hash,
+    new_block_hashes_out,
+    outs_by_block,
+    cache_state_change_out);
+
+  TIME_MEASURE_FINISH(sync_blocks_time);
+
+  outs_by_last_locked_time_ms_inout += collecting_outs_by_last_locked_block;
+  sync_blocks_time_ms_inout += sync_blocks_time;
+
+  LOG_PRINT_L1("Total time spent building tree: " << sync_blocks_time_ms_inout / 1000
+      << " , time spent collecting outs by unlock time while building tree: " << outs_by_last_locked_time_ms_inout / 1000);
+}
+//----------------------------------------------------------------------------------------------------
+// - start_parsed_block_i_out on return should be set to the first parsed block index in parsed_blocks that we want to
+//   start **processing** from (i.e. all blocks starting from that index should be new blocks we have not yet processed,
+//   that are contiguous to the hashchain). If >= parsed_blocks.size(), we've already processed all the parsed blocks.
+static uint64_t check_for_reorg(const uint64_t parsed_blocks_start_idx, const crypto::hash &top_hash, const std::vector<tools::wallet2::parsed_block> &parsed_blocks, const hashchain &blockchain, const uint64_t max_reorg_depth, uint64_t &start_parsed_block_i_out)
+{
+  start_parsed_block_i_out = 0;
+  uint64_t split_point_out = 0;
+
+  uint64_t i, cur_block_idx;
+
+  if (parsed_blocks.empty())
+  {
+    // Empty blocks should mean we requested blocks starting from the current chain tip.
+    if (blockchain.size() > parsed_blocks_start_idx)
+    {
+      // But if our local chain is ahead, then the daemon may have popped blocks, and the wallet now should do the same
+      split_point_out = parsed_blocks_start_idx;
+      goto set_start_parsed_block_i_out;
+    }
+
+    // We should be synced to tip
+    crypto::hash top_synced_hash;
+    get_top_synced_block(blockchain, top_synced_hash);
+    THROW_WALLET_EXCEPTION_IF(top_synced_hash != top_hash, error::wallet_internal_error,
+      "check_for_reorg: local top block does not match daemon's");
+    return split_point_out;
+  }
+
+  // Note: this section assumes the wallet used its latest short_chain_history in the getblocks.bin request.
+  // The daemon response should always include at least 1 block with prev_id included in our local chain
+  // (see block_ids_skip_common_block param). If there was a reorg, then the daemon resp includes a block w/prev_id in
+  // our local chain that is contiguous to the main chain, and also returns contiguous blocks after. It's possible the
+  // resp includes multiple blocks we have already synced, since short_chain_history has gaps in it. If
+  // parsed_blocks_start_idx-1 is not in our hashchain, however, then the reorg must have occurred earlier than the
+  // wallet's max reorg depth (since short_chain_history should have included m_blockchain.offset(), i.e. the oldest
+  // block we can handle a reorg back to).
+
+  THROW_WALLET_EXCEPTION_IF(parsed_blocks_start_idx == 0, error::wallet_internal_error,
+    "check_for_reorg: genesis is not expected to be included in response");
+  THROW_WALLET_EXCEPTION_IF(!blockchain.is_in_bounds(parsed_blocks_start_idx-1), error::reorg_depth_error,
+    "Daemon's response did not include a block in the local hashchain, we must have exceeded the max reorg depth");
+
+  // Starting from the first parsed block's prev id, make sure the parsed blocks are contiguous to locally synced blocks
+  i = 0;
+  cur_block_idx = parsed_blocks_start_idx - 1;
+  while (i < parsed_blocks.size() && cur_block_idx < blockchain.size())
+  {
+    MDEBUG("Checking for reorg split point on block " << cur_block_idx);
+    THROW_WALLET_EXCEPTION_IF(!blockchain.is_in_bounds(cur_block_idx), error::wallet_internal_error,
+      "check_for_reorg: parsed block is not in bounds");
+    if (blockchain[cur_block_idx] != parsed_blocks.at(i).block.prev_id)
+    {
+      // Reorg detected!
+      split_point_out = cur_block_idx;
+      goto set_start_parsed_block_i_out;
+    }
+
+    ++i;
+    ++cur_block_idx;
+  }
+
+  // If we've checked all of our own locally synced blocks and no reorg identified, we're done
+  if (cur_block_idx >= blockchain.size())
+    goto set_start_parsed_block_i_out;
+
+  // Finally, check the last hash in parsed blocks for a reorg
+  MDEBUG("Checking for reorg split point on last parsed block " << cur_block_idx);
+  THROW_WALLET_EXCEPTION_IF(!blockchain.is_in_bounds(cur_block_idx), error::wallet_internal_error,
+    "check_for_reorg: last parsed block is not in bounds");
+
+  // Reorg identified if our locally synced block hash doesn't line up to the daemon's reported
+  if (blockchain[cur_block_idx] != parsed_blocks.back().hash)
+  {
+    // Reorg detected and split point identified
+    MDEBUG("Reorg identified on last parsed block");
+    split_point_out = cur_block_idx;
+    goto set_start_parsed_block_i_out;
+  }
+
+  // OR the hash is the chain's top hash, but we have synced more blocks beyond that block (e.g. daemon popped blocks)
+  if (blockchain[cur_block_idx] == top_hash && blockchain.size() > (cur_block_idx + 1))
+  {
+    // The split point is the block after cur_block_idx
+    MDEBUG("The local chain is longer than the daemon's");
+    split_point_out = cur_block_idx + 1;
+    goto set_start_parsed_block_i_out;
+  }
+
+set_start_parsed_block_i_out:
+  if (split_point_out == 0)
+  {
+    // No reorg, set start_parsed_block_i_out to the first block in parsed_blocks we have not yet processed.
+    start_parsed_block_i_out = std::max((uint64_t)blockchain.size(), parsed_blocks_start_idx) - parsed_blocks_start_idx;
+    return split_point_out;
+  }
+
+  // There was a reorg!
+  MINFO("Reorg identified at block " << split_point_out << ", current m_blockchain size: " << blockchain.size());
+
+  // Check reorg depth
+  THROW_WALLET_EXCEPTION_IF(split_point_out >= blockchain.size(), error::wallet_internal_error,
+    "check_for_reorg: reorg split point should not be above blockchain size");
+  const uint64_t reorg_depth = blockchain.size() - split_point_out;
+  THROW_WALLET_EXCEPTION_IF(reorg_depth >= max_reorg_depth, error::reorg_depth_error,
+    "Reorg detected that exceeds max reorg depth");
+
+  THROW_WALLET_EXCEPTION_IF(!blockchain.is_in_bounds(split_point_out), error::wallet_internal_error,
+    "check_for_reorg: reorg split point not in bounds");
+  THROW_WALLET_EXCEPTION_IF(parsed_blocks_start_idx > split_point_out, error::wallet_internal_error,
+    "check_for_reorg: reorg split point is expected to be above parsed blocks start");
+
+  start_parsed_block_i_out = (split_point_out - parsed_blocks_start_idx);
+  return split_point_out;
+}
+//----------------------------------------------------------------------------------------------------
+static std::list<crypto::hash> prepare_next_short_chain_history(const uint64_t parsed_blocks_start_idx, const uint64_t start_parsed_block_i, const std::vector<tools::wallet2::parsed_block> &parsed_blocks, const uint64_t m_max_reorg_depth, const hashchain &m_blockchain)
+{
+  THROW_WALLET_EXCEPTION_IF(parsed_blocks.empty(), error::wallet_internal_error, "prepare_next_short_chain_history: empty parsed blocks");
+
+  // Copy the current m_blockchain into a new struct we'll use to help sync
+  hashchain sync_chain = m_blockchain;
+  std::list<crypto::hash> short_chain_history;
+
+  MDEBUG("Start parsed block i to sync local hashchain: " << start_parsed_block_i);
+  if (start_parsed_block_i >= parsed_blocks.size())
+  {
+    // We must already have all parsed blocks in our local chain. We want to request contiguous blocks on next loop,
+    // so we trim this hashchain so that on next loop, we'll request the blocks contiguous to these parsed blocks.
+    const uint64_t next_start_block = parsed_blocks_start_idx + parsed_blocks.size();
+    MDEBUG("Trimming copy of local hashchain to just before block " << next_start_block);
+    if (sync_chain.size() > next_start_block)
+      sync_chain.crop(next_start_block);
+
+    // Make sure we have the expected top hash
+    const uint64_t hashchain_top_block_idx = next_start_block - 1;
+    crypto::hash cur_top_block_hash;
+    THROW_WALLET_EXCEPTION_IF(get_top_synced_block(sync_chain, cur_top_block_hash) != hashchain_top_block_idx, error::wallet_internal_error,
+      "prepare_next_short_chain_history: local hashchain size is expected to be equal to the next start block");
+    THROW_WALLET_EXCEPTION_IF(cur_top_block_hash != parsed_blocks.back().block.hash, error::wallet_internal_error,
+      "prepare_next_short_chain_history: local hashchain new top block is not the expected top block");
+
+    get_short_chain_history(sync_chain, short_chain_history);
+    return short_chain_history;
+  }
+
+  // Make sure we'll continue sync contiguously on top of hashchain
+  crypto::hash cur_top_block_hash;
+  get_top_synced_block(sync_chain, cur_top_block_hash);
+
+  const crypto::hash &prev_hash = parsed_blocks_start_idx == 0
+    ? parsed_blocks.at(0).block.hash
+    : parsed_blocks.at(start_parsed_block_i).block.prev_id;
+  THROW_WALLET_EXCEPTION_IF(cur_top_block_hash != prev_hash, error::wallet_internal_error,
+    "prepare_next_short_chain_history: parsed blocks should be contiguous");
+
+  // Add the parsed block hashes to the hashchain
+  for (std::size_t i = start_parsed_block_i; i < parsed_blocks.size(); ++i)
+    sync_chain.push_back(parsed_blocks[i].hash);
+
+  shrink_hashchain(m_max_reorg_depth, sync_chain);
+
+  get_short_chain_history(sync_chain, short_chain_history);
+  return short_chain_history;
+}
+//----------------------------------------------------------------------------------------------------
+static std::list<crypto::hash> prepare_first_short_chain_history(const bool m_first_refresh_done, const bool trusted_daemon, const hashchain &m_blockchain)
+{
+  std::list<crypto::hash> short_chain_history;
+  if (m_first_refresh_done || trusted_daemon)
+  {
+    MINFO("Refresh starting from block " << m_blockchain.size());
+    get_short_chain_history(m_blockchain, short_chain_history);
+    return short_chain_history;
+  }
+
+  // Make a local copy of our local hashchain so we can modify it
+  hashchain cur_chain = m_blockchain;
+
+  // Granularize the starting refresh height, to avoid revealing fingerprint
+  // of refresh start height to an untrusted daemon.
+  const uint64_t new_blockchain_size = std::max((size_t)(cur_chain.size() / FIRST_REFRESH_GRANULARITY * FIRST_REFRESH_GRANULARITY), cur_chain.offset());
+  if (new_blockchain_size > cur_chain.offset())
+    cur_chain.crop(new_blockchain_size);
+  THROW_WALLET_EXCEPTION_IF(!cur_chain.is_in_bounds(m_blockchain.offset()), error::wallet_internal_error, "cur_chain is missing m_blockchain offset");
+
+  MINFO("Granular refresh starting from block " << cur_chain.size());
+  get_short_chain_history(cur_chain, short_chain_history);
+  return short_chain_history;
+}
+//----------------------------------------------------------------------------------------------------
+// Return true if wallet should proceed with refresh, or false if wallet should not
+bool wallet2::bump_refresh_start_height(const uint64_t init_start_height, const bool trusted_daemon)
+{
+  if (m_blockchain.size() > 1 && m_tree_cache.n_synced_blocks() == 0)
+  {
+    // Clear the wallet so that we re-sync the tree and get received output paths
+    // Note: technically clearing isn't fully necessary with a switch to FCMP++'s spendable only with new outputs after the fork
+    // TODO: save tx dests and frozen status (see seraphis-migration PR)
+    this->clear_soft(false);
+  }
+
+  const uint64_t start_height = std::max(m_refresh_from_block_height, init_start_height);
+  if (m_blockchain.size() >= start_height)
+  {
+    MDEBUG("Refresh will ignore low start_height " << init_start_height
+        << " and proceed to scan contiguously on top of already synced blocks");
+    return true;
+  }
+
+  // Bring start_height back 1 because scanning starts *on top of* prev block
+  const uint64_t top_prev_block_idx = start_height - 1;
+
+  // Granular-ize the start height, clamping to divisble by 1024 to avoid revealing exact start block to untrusted daemon
+  const uint64_t granularized_init_block_idx = top_prev_block_idx / FIRST_REFRESH_GRANULARITY * FIRST_REFRESH_GRANULARITY;
+
+  if (m_blockchain.size() > 1 && m_blockchain.size() == m_tree_cache.n_synced_blocks()
+    && m_blockchain.size() > granularized_init_block_idx)
+  {
+    MDEBUG("Refreshing on top of granularized block " << granularized_init_block_idx);
+    return true;
+  }
+
+  // Only actually use the granularized start height for first sync with an untrusted daemon
+  const uint64_t init_block_idx = trusted_daemon ? top_prev_block_idx : granularized_init_block_idx;
+
+  // If the wallet has already synced, we throw because it *cannot* skip forwards to the higher height.
+  // We *must* scan contiguously in order to maintain the correct tree state. The user should call rescan_blockchain
+  // to clear their wallet, so we can start scanning from the higher height from an empty wallet.
+  THROW_WALLET_EXCEPTION_IF(m_blockchain.size() != 1 || m_tree_cache.n_synced_blocks() != 0, error::needs_rescan);
+
+  // Get the corresponding hash from the daemon
+  crypto::hash init_block_hash;
+  {
+    cryptonote::COMMAND_RPC_GETBLOCKHASH::request req = AUTO_VAL_INIT(req);
+    cryptonote::COMMAND_RPC_GETBLOCKHASH::response res = AUTO_VAL_INIT(res);
+    epee::json_rpc::error error;
+    error.code = 0;
+    req.push_back(init_block_idx);
+
+    const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+    bool r = net_utils::invoke_http_json_rpc("/json_rpc", "on_get_block_hash", req, res, error, *m_http_client, rpc_timeout);
+    if (error.code == CORE_RPC_ERROR_CODE_TOO_BIG_HEIGHT) {
+      // We don't need to sync if start height is higher than the daemon height
+      MWARNING("Refresh start height is higher than the current chain tip, not syncing");
+      return false;
+    }
+    THROW_WALLET_EXCEPTION_IF(!r || error.code != 0, error::get_block_hash_error, error.message);
+    THROW_WALLET_EXCEPTION_IF(res.size() != 64, error::get_block_hash_error, "Hash is not 32 bytes as expected");
+    r = epee::string_tools::hex_to_pod(res, init_block_hash);
+    THROW_WALLET_EXCEPTION_IF(!r, error::get_block_hash_error, "Failed to parse getblockhash hash");
+  }
+
+  MINFO("Starting scanner on top of block " << init_block_idx << " , hash " << init_block_hash);
+  m_blockchain.set_top_block(init_block_hash, init_block_idx);
+
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::handle_reorg_depth_error(const uint64_t start_height, const std::exception_ptr &exception, std::map<std::pair<uint64_t, uint64_t>, size_t> &output_tracker_cache)
+{
+  // Reorg detected, but it may be too deep for us to be able to handle!
+
+  // If the reorg starts from below our restore height, we may be able to handle it. Otherwise rethrow.
+  if (start_height >= m_refresh_from_block_height)
+    std::rethrow_exception(exception);
+
+  // If we have not already synced beyond the wallet's restore height + max depth n blocks, then it should be fine to
+  // reset the wallet and restart the scanner from the restore height. Othwerwise rethrow.
+  if (m_blockchain.size() > (m_refresh_from_block_height + m_max_reorg_depth))
+    std::rethrow_exception(exception);
+
+  // If the wallet has *any* transfers below the restore height, then it may have manual scan_tx'd txs, and we don't
+  // want to clear those. Rethrow to indicate to the user the wallet needs to be manually rescanned.
+  for (const auto &td : m_transfers)
+    if (td.m_block_height < m_refresh_from_block_height)
+      std::rethrow_exception(exception);
+
+  // We can handle the reorg, it's actually not too deep
+  const std::string what_happened = "Reorg detected below the wallet's restore height, resetting wallet";
+  LOG_PRINT_L1(what_happened);
+
+  this->handle_reorg(m_refresh_from_block_height, output_tracker_cache);
+  THROW_WALLET_EXCEPTION_IF(m_transfers.size(), error::wallet_internal_error,
+    "check_and_handle_reorg: m_transfers should be empty after handling the reorg back to restore height");
+
+  this->setup_new_blockchain(false);
+
+  // Throw a generic runtime error so the caller can retry the refresh while loop
+  throw std::runtime_error(what_happened);
+}
+//----------------------------------------------------------------------------------------------------
+uint64_t wallet2::check_and_handle_reorg(const uint64_t start_height, const crypto::hash &top_hash, const std::vector<parsed_block> &parsed_blocks, std::map<std::pair<uint64_t, uint64_t>, size_t> &output_tracker_cache)
+{
+  // Make sure m_blockchain and m_tree_cache match states before handling reorg
+  assert_top_block_match(m_blockchain, m_tree_cache);
+
+  // Get the deepest block we can reorg back to and set max reorg depth
+  fcmp_pp::curve_trees::BlockMeta oldest_synced_block;
+  THROW_WALLET_EXCEPTION_IF(!m_tree_cache.get_oldest_block(oldest_synced_block), error::wallet_internal_error,
+    "check_and_handle_reorg: failed to get front block from tree cache");
+  THROW_WALLET_EXCEPTION_IF(oldest_synced_block.blk_idx > m_tree_cache.n_synced_blocks(), error::wallet_internal_error,
+    "check_and_handle_reorg: front synced block idx should not be higher than n synced blocks");
+  const uint64_t max_reorg_depth = m_tree_cache.n_synced_blocks() - oldest_synced_block.blk_idx;
+
+  // Check parsed blocks against m_blockchain for a reorg, starting by checking the deepest block we can handle a reorg
+  // back to, or the first parsed block, whichever is higher.
+  uint64_t start_parsed_block_i = 0;
+  uint64_t reorg_split_point = 0;
+  try
+  {
+    reorg_split_point = check_for_reorg(start_height, top_hash, parsed_blocks, m_blockchain, max_reorg_depth, start_parsed_block_i);
+  }
+  catch (const error::reorg_depth_error&)
+  {
+    this->handle_reorg_depth_error(start_height, std::current_exception(), output_tracker_cache);
+    throw;
+  }
+  catch (...)
+  {
+    std::rethrow_exception(std::current_exception());
+  }
+
+  // Finished reorg check, now handle it
+  if (reorg_split_point == 0)
+  {
+    MDEBUG("No reorg detected");
+    return start_parsed_block_i;
+  }
+
+  // Handle reorg on main wallet cache
+  this->handle_reorg(reorg_split_point, output_tracker_cache);
+
+  const uint64_t cur_top_block_idx = reorg_split_point - 1;
+  crypto::hash cur_top_block_hash;
+  THROW_WALLET_EXCEPTION_IF(get_top_synced_block(m_blockchain, cur_top_block_hash) != cur_top_block_idx,
+    error::wallet_internal_error, "unexpected top block after handling reorg on main wallet cache");
+
+  // Handle reorg for tree cache
+  THROW_WALLET_EXCEPTION_IF(!m_tree_cache.pop_to_block(cur_top_block_idx, cur_top_block_hash),
+    error::wallet_internal_error, "check_and_handle_reorg: failed to pop blocks from tree cache");
+
+  // Make sure m_blockchain and m_tree_cache match states after handling reorg
+  assert_top_block_match(m_blockchain, m_tree_cache);
+
+  MINFO("Finished handling reorg on block " << reorg_split_point);
+
+  return start_parsed_block_i;
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::parse_block_round(const cryptonote::blobdata &blob, cryptonote::block &bl, crypto::hash &bl_id, bool &error) const
@@ -3305,6 +3790,7 @@ void wallet2::reset_pool_info_query_time()
 {
   const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
   m_pool_info_query_time = 0;
+  m_secondary_pool_info_query_time = 0;
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_pool_info_extent(const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &res, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &process_txs, bool refreshed)
@@ -3352,42 +3838,51 @@ void wallet2::process_pool_info_extent(const cryptonote::COMMAND_RPC_GET_BLOCKS_
   complete = resolved == added_pool_txids.size();
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> &o_indices, uint64_t &current_height, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs)
+void wallet2::pull_blocks(bool check_pool, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> &o_indices, crypto::hash &top_hash, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, boost::optional<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::init_tree_sync_data_t> &init_tree_sync_data)
 {
   cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request req = AUTO_VAL_INIT(req);
   cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response res = AUTO_VAL_INIT(res);
   req.block_ids = short_chain_history;
-
-  MDEBUG("Pulling blocks: start_height " << start_height);
-
+  req.block_ids_exclusive = true; // start with the first new block after highest common block
   req.prune = true;
-  req.start_height = start_height;
-  req.no_miner_tx = m_refresh_type == RefreshNoCoinbase;
+  req.no_miner_tx = false; // always need the miner tx so we can grow the tree correctly
+  req.init_tree_sync = m_tree_cache.n_synced_blocks() == 0;
 
-  req.requested_info = (first && !m_background_syncing) ? COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_AND_POOL : COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_ONLY;
+  MDEBUG("Requesting blocks starting on top of block hash " << req.block_ids.front()
+      << ", n blocks synced: " << m_blockchain.size() << ", init_tree_sync: " << req.init_tree_sync);
+
+  req.requested_info = check_pool ? COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_AND_POOL : COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_ONLY;
+  if (check_pool)
+    req.pool_info_since = m_pool_info_query_time;
+
   {
     const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
-    if (try_incremental && !m_background_syncing)
-      req.pool_info_since = m_pool_info_query_time;
     bool r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout);
     THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
     THROW_WALLET_EXCEPTION_IF(res.blocks.size() != res.output_indices.size(), error::wallet_internal_error,
         "mismatched blocks (" + boost::lexical_cast<std::string>(res.blocks.size()) + ") and output_indices (" +
         boost::lexical_cast<std::string>(res.output_indices.size()) + ") sizes from daemon");
-    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
-      m_pool_info_query_time = res.daemon_time;
+    THROW_WALLET_EXCEPTION_IF(req.init_tree_sync && res.init_tree_sync_data.init_block_hash == crypto::null_hash,
+        error::wallet_internal_error, "daemon did not include requested init tree sync data");
   }
 
-  blocks_start_height = res.start_height;
+  blocks_start_height = (res.start_height == 0 && blocks.empty())
+    ? res.current_height // expected: the client requested blocks starting on top of the chain tip
+    : res.start_height;
   blocks = std::move(res.blocks);
   o_indices = std::move(res.output_indices);
-  current_height = res.current_height;
+  top_hash = res.top_block_hash;
+  if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
+    m_pool_info_query_time = res.daemon_time;
+  if (req.init_tree_sync)
+    init_tree_sync_data = boost::optional<COMMAND_RPC_GET_BLOCKS_FAST::init_tree_sync_data_t>(std::move(res.init_tree_sync_data));
 
   MDEBUG("Pulled blocks: blocks_start_height " << blocks_start_height << ", count " << blocks.size()
       << ", height " << blocks_start_height + blocks.size() << ", node height " << res.current_height
+      << ", top hash " << top_hash
       << ", pool info " << static_cast<unsigned int>(res.pool_info_extent));
 
-  if (first && !m_background_syncing)
+  if (check_pool)
   {
     if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
     {
@@ -3404,235 +3899,210 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
 
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::pull_hashes(uint64_t start_height, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<crypto::hash> &hashes)
-{
-  cryptonote::COMMAND_RPC_GET_HASHES_FAST::request req = AUTO_VAL_INIT(req);
-  cryptonote::COMMAND_RPC_GET_HASHES_FAST::response res = AUTO_VAL_INIT(res);
-  req.block_ids = short_chain_history;
-
-  req.start_height = start_height;
-
-  {
-    const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
-    bool r = net_utils::invoke_http_bin("/gethashes.bin", req, res, *m_http_client, rpc_timeout);
-    THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "gethashes.bin", error::get_hashes_error, get_rpc_status(m_trusted_daemon, res.status));
-  }
-
-  blocks_start_height = res.start_height;
-  hashes = std::move(res.m_block_ids);
-}
-//----------------------------------------------------------------------------------------------------
-void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vector<cryptonote::block_complete_entry> &blocks, const std::vector<parsed_block> &parsed_blocks, uint64_t& blocks_added, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
+void wallet2::process_parsed_blocks(const uint64_t start_height, const uint64_t start_parsed_block_i, const std::vector<cryptonote::block_complete_entry> &blocks, const std::vector<parsed_block> &parsed_blocks, uint64_t& blocks_added, std::map<std::pair<uint64_t, uint64_t>, size_t> &output_tracker_cache)
 {
   blocks_added = 0;
+  THROW_WALLET_EXCEPTION_IF(blocks.size() != parsed_blocks.size(), error::wallet_internal_error, "blocks <> parsed_blocks size mismatch");
+  assert_top_block_match(m_blockchain, m_tree_cache);
 
-  THROW_WALLET_EXCEPTION_IF(blocks.size() != parsed_blocks.size(), error::wallet_internal_error, "size mismatch");
-  THROW_WALLET_EXCEPTION_IF(!m_blockchain.is_in_bounds(start_height), error::out_of_hashchain_bounds_error);
+  MDEBUG("Processing parsed blocks, start_parsed_block_i: " << start_parsed_block_i
+      << ", parsed_blocks.size(): "                         << parsed_blocks.size()
+      << ", start_height: "                                 << start_height
+      << ", m_blockchain.size(): "                          << m_blockchain.size());
+
+  if (start_parsed_block_i >= parsed_blocks.size()) {
+    // No blocks to scan
+    assert_top_block_match(m_blockchain, m_tree_cache);
+    return;
+  }
+
+  // Set the TreeSyncStartParams, which we'll need to sync
+  const TreeSyncStartParams tree_sync_start_params{
+      .start_block_idx      = start_height + start_parsed_block_i,
+      .start_parsed_block_i = start_parsed_block_i,
+      .prev_block_hash      = parsed_blocks.at(start_parsed_block_i).block.prev_id,
+    };
+  MDEBUG("Starting tree sync, start_block_idx: " << tree_sync_start_params.start_block_idx
+      << ", start_parsed_block_i: "              << tree_sync_start_params.start_parsed_block_i
+      << ", prev_block_hash: "                   << tree_sync_start_params.prev_block_hash);
+
+  // Make sure we're syncing contiguously on top of locally synced chain
+  THROW_WALLET_EXCEPTION_IF(m_blockchain.size() == 0, error::wallet_internal_error, "process_parsed_blocks: empty m_blockchain");
+  THROW_WALLET_EXCEPTION_IF(tree_sync_start_params.start_block_idx != m_blockchain.size(), error::wallet_internal_error,
+    "process_parsed_blocks: expect contiguous syncing on top of m_blockchain");
+  THROW_WALLET_EXCEPTION_IF(!m_blockchain.is_in_bounds(tree_sync_start_params.start_block_idx - 1)
+    || tree_sync_start_params.prev_block_hash != m_blockchain[tree_sync_start_params.start_block_idx - 1], error::wallet_internal_error,
+    "process_parsed_blocks: expect contiguous syncing on top of m_blockchain, block hash mismatch");
 
   tools::threadpool& tpool = tools::threadpool::getInstanceForCompute();
 
+  // Use outputs to build the curve tree in a separate thread
+  tools::threadpool::waiter tree_sync_blocks_waiter(tpool);
+  std::vector<crypto::hash> new_block_hashes;
+  fcmp_pp::curve_trees::TreeCacheV1::CacheStateChange tree_cache_state_change;
+
+  // Get the tree extension in parallel to identifying receives in the rest of
+  // this function. After identifying receives in parallel, we'll then process
+  // the tree extension, saving any path elements we need for received outputs,
+  // and throwing away excess tree elems we won't need to continue syncing.
+  tpool.submit(&tree_sync_blocks_waiter, [this, &parsed_blocks, &new_block_hashes, &tree_cache_state_change, tree_sync_start_params]() {
+      prepare_tree_state_change(tree_sync_start_params, parsed_blocks, m_tree_cache, m_outs_by_last_locked_time_ms, m_sync_blocks_time_ms, new_block_hashes, tree_cache_state_change);
+    });
+
+  // Count num_txes and num_tx_outputs we're going to scan
   size_t num_txes = 0;
-  std::vector<tx_cache_data> tx_cache_data;
-  for (size_t i = 0; i < blocks.size(); ++i)
-    num_txes += 1 + parsed_blocks[i].txes.size();
-  tx_cache_data.resize(num_txes);
-  size_t txidx = 0;
-  crypto::hash prev_block_id;
-  bool has_prev_block = m_blockchain.is_in_bounds(start_height - 1);
-  tools::threadpool::waiter cache_waiter(tpool);
-  if (has_prev_block) {
-    prev_block_id = m_blockchain[start_height - 1];
+  size_t num_tx_outputs = 0;
+  for (size_t i = start_parsed_block_i; i < parsed_blocks.size(); ++i)
+  {
+    const parsed_block &par_blk = parsed_blocks[i];
+    num_txes += 1 + par_blk.txes.size();
+    num_tx_outputs += par_blk.block.miner_tx.vout.size();
+    for (const cryptonote::transaction &tx : par_blk.txes)
+      num_tx_outputs += tx.vout.size();
   }
-  for (size_t i = 0; i < blocks.size(); ++i)
-  {
-    if (has_prev_block) {
-      THROW_WALLET_EXCEPTION_IF(prev_block_id != parsed_blocks[i].block.prev_id, error::wallet_internal_error,
-          "Parent block hash mismatch at height " + std::to_string(start_height + i) +
-          ": expected " + string_tools::pod_to_hex(prev_block_id) +
-          ", but received a new block with prev_id " + string_tools::pod_to_hex(parsed_blocks[i].block.prev_id));
-    }
-    prev_block_id = parsed_blocks[i].hash;
-    has_prev_block = true;
 
-    THROW_WALLET_EXCEPTION_IF(parsed_blocks[i].txes.size() != parsed_blocks[i].block.tx_hashes.size(),
-        error::wallet_internal_error, "Mismatched parsed_blocks[i].txes.size() and parsed_blocks[i].block.tx_hashes.size()");
-    if (should_skip_block(parsed_blocks[i].block, start_height + i))
-    {
-      txidx += 1 + parsed_blocks[i].block.tx_hashes.size();
-      continue;
-    }
-    if (m_refresh_type != RefreshNoCoinbase)
-      tpool.submit(&cache_waiter, [&, i, txidx](){ cache_tx_data(parsed_blocks[i].block.miner_tx, get_transaction_hash(parsed_blocks[i].block.miner_tx), tx_cache_data[txidx]); });
-    ++txidx;
-    for (size_t idx = 0; idx < parsed_blocks[i].txes.size(); ++idx)
-    {
-      tpool.submit(&cache_waiter, [&, i, idx, txidx](){ cache_tx_data(parsed_blocks[i].txes[idx], parsed_blocks[i].block.tx_hashes[idx], tx_cache_data[txidx]); });
-      ++txidx;
-    }
+  try
+  {
+  // TODO: tx_scan_job for FCMP++-384 outputs
+
+  // hw::device &hwdev =  m_account.get_device();
+  // hw::reset_mode rst(hwdev);
+  // hwdev.set_mode(hw::device::TRANSACTION_PARSE);
+
+  // const auto k_view_incoming_dev = this->get_view_incoming_key_device();
+
+  // // define view-incoming scan and key image derivation job
+  // std::vector<std::optional<wallet::enote_view_incoming_scan_info_t>> enote_scan_infos(num_tx_outputs);
+  // std::vector<std::optional<crypto::key_image>> output_key_images(num_tx_outputs);
+  // bool password_failure = false;
+  // auto tx_scan_job = [this, &enote_scan_infos, &output_key_images, &password_failure, &k_view_incoming_dev]
+  //   (const cryptonote::transaction &tx, size_t tx_output_idx)
+  // {
+  //   const size_t output_span_end = tx_output_idx + tx.vout.size();
+  //   if (output_span_end > enote_scan_infos.size() || output_span_end > output_key_images.size())
+  //   {
+  //     LOG_ERROR("BUG: tx scan worker output index out of bounds, skipping...");
+  //     return;
+  //   }
+  //   wallet::view_incoming_scan_transaction(tx,
+  //     *k_view_incoming_dev,
+  //     {&m_account.get_keys().m_account_address.m_spend_public_key, 1}, //! @TODO: Carrot/hybrid
+  //     this->m_subaddresses,
+  //     {&enote_scan_infos[0] + tx_output_idx, tx.vout.size()});
+
+  //   // if view-incoming scan was successful, try deriving the key image
+  //   for (size_t i = tx_output_idx; i < output_span_end; ++i)
+  //   {
+  //     if (!enote_scan_infos.at(i))
+  //       continue;
+
+  //     scan_key_image(*enote_scan_infos.at(i), /*pool=*/false, output_key_images[i], password_failure);
+  //   }
+  // }; //tx_scan_job
+
+  // // create tx scanning jobs for all relevant tx outputs in all blocks
+  // tools::threadpool::waiter scan_blocks_waiter(tpool);
+  // size_t tx_output_idx = 0;
+  // for (size_t i = start_parsed_block_i; i < blocks.size(); ++i)
+  // {
+  //   const parsed_block &par_blk = parsed_blocks.at(i);
+  //   const std::uint64_t height = start_height + i;
+  //   const bool skip_scan_for_this_block = should_skip_block(par_blk.block, height);
+  //   if (!skip_scan_for_this_block && m_refresh_type != RefreshNoCoinbase)
+  //     tpool.submit(&scan_blocks_waiter, std::bind(tx_scan_job, std::cref(par_blk.block.miner_tx), tx_output_idx));
+  //   tx_output_idx += par_blk.block.miner_tx.vout.size();
+  //   for (const cryptonote::transaction &tx : par_blk.txes)
+  //   {
+  //     if (!skip_scan_for_this_block)
+  //       tpool.submit(&scan_blocks_waiter, std::bind(tx_scan_job, std::cref(tx), tx_output_idx));
+  //     tx_output_idx += tx.vout.size();
+  //   }
+  // }
+  // if (!scan_blocks_waiter.wait())
+  // {
+  //   THROW_WALLET_EXCEPTION_IF(password_failure, error::password_needed);
+  //   THROW_WALLET_EXCEPTION(error::wallet_internal_error, "Unrecognized exception in enote scanning threadpool");
+  // }
+
+  // // Start processing blockchain entries with scanned outputs
+  // tx_output_idx = 0;
+  // for (size_t i = start_parsed_block_i; i < blocks.size(); ++i)
+  // {
+  //   const size_t current_index = start_height + i;
+  //   const crypto::hash &bl_id = parsed_blocks[i].hash;
+  //   const cryptonote::block &bl = parsed_blocks[i].block;
+
+  //   size_t n_block_outputs = bl.miner_tx.vout.size();
+  //   for (const cryptonote::transaction &tx : parsed_blocks.at(i).txes)
+  //     n_block_outputs += tx.vout.size();
+  //   const epee::span<const std::optional<wallet::enote_view_incoming_scan_info_t>> enote_scan_infos_span(
+  //     enote_scan_infos.data() + tx_output_idx, n_block_outputs);
+  //   const epee::span<const std::optional<crypto::key_image>> output_key_images_span(
+  //     output_key_images.data() + tx_output_idx, n_block_outputs);
+
+  //   this->process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, enote_scan_infos_span, output_key_images_span, output_tracker_cache);
+
+  //   ++blocks_added;
+  //   tx_output_idx += n_block_outputs;
+  // }
   }
-  THROW_WALLET_EXCEPTION_IF(txidx != num_txes, error::wallet_internal_error, "txidx does not match tx_cache_data size");
-  THROW_WALLET_EXCEPTION_IF(!cache_waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-
-  hw::device &hwdev =  m_account.get_device();
-  hw::reset_mode rst(hwdev);
-  hwdev.set_mode(hw::device::TRANSACTION_PARSE);
-  const cryptonote::account_keys &keys = m_account.get_keys();
-
-  auto gender = [&](wallet2::is_out_data &iod) {
-    if (!hwdev.generate_key_derivation(iod.pkey, keys.m_view_secret_key, iod.derivation))
-    {
-      MWARNING("Failed to generate key derivation from tx pubkey, skipping");
-      static_assert(sizeof(iod.derivation) == sizeof(rct::key), "Mismatched sizes of key_derivation and rct::key");
-      memcpy(&iod.derivation, rct::identity().bytes, sizeof(iod.derivation));
-    }
-  };
-
-  tools::threadpool::waiter derivation_waiter(tpool);
-  for (size_t i = 0; i < tx_cache_data.size(); ++i)
+  catch (...)
   {
-    if (tx_cache_data[i].empty())
-      continue;
-    tpool.submit(&derivation_waiter, [&gender, &tx_cache_data, i]() {
-      auto &slot = tx_cache_data[i];
-      for (auto &iod: slot.primary)
-        gender(iod);
-      for (auto &iod: slot.additional)
-        gender(iod);
-    }, true);
-  }
-  THROW_WALLET_EXCEPTION_IF(!derivation_waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-
-  auto geniod = [&](const cryptonote::transaction &tx, size_t n_vouts, size_t txidx) {
-    for (size_t k = 0; k < n_vouts; ++k)
+    if (!tree_sync_blocks_waiter.wait())
     {
-      const auto &o = tx.vout[k];
-      crypto::public_key output_public_key;
-      if (get_output_public_key(o, output_public_key))
-      {
-        std::vector<crypto::key_derivation> additional_derivations;
-        additional_derivations.reserve(tx_cache_data[txidx].additional.size());
-        for (const auto &iod: tx_cache_data[txidx].additional)
-          additional_derivations.push_back(iod.derivation);
-        for (size_t l = 0; l < tx_cache_data[txidx].primary.size(); ++l)
-        {
-          THROW_WALLET_EXCEPTION_IF(tx_cache_data[txidx].primary[l].received.size() != n_vouts,
-              error::wallet_internal_error, "Unexpected received array size");
-          tx_cache_data[txidx].primary[l].received[k] = is_out_to_acc_precomp(m_subaddresses, output_public_key, tx_cache_data[txidx].primary[l].derivation, additional_derivations, k, hwdev, get_output_view_tag(o));
-          additional_derivations.clear();
-        }
-      }
-    }
-  };
-  struct geniod_params
-  {
-    const cryptonote::transaction &tx;
-    size_t n_outs;
-    size_t txidx;
-  };
-  std::vector<geniod_params> geniods;
-  geniods.reserve(num_txes);
-
-  tools::threadpool::waiter output_waiter(tpool);
-  txidx = 0;
-  uint8_t hf_version_view_tags = get_view_tag_fork();
-  for (size_t i = 0; i < blocks.size(); ++i)
-  {
-    if (should_skip_block(parsed_blocks[i].block, start_height + i))
-    {
-      txidx += 1 + parsed_blocks[i].block.tx_hashes.size();
-      continue;
-    }
-
-    if (m_refresh_type != RefreshType::RefreshNoCoinbase)
-    {
-      THROW_WALLET_EXCEPTION_IF(txidx >= tx_cache_data.size(), error::wallet_internal_error, "txidx out of range");
-      const cryptonote::transaction& tx = parsed_blocks[i].block.miner_tx;
-      const size_t n_vouts = (m_refresh_type == RefreshType::RefreshOptimizeCoinbase && tx.version < 2 && !tx.vout.empty()) ? 1 : tx.vout.size();
-      if (n_vouts > 0)
-      {
-        if (parsed_blocks[i].block.major_version >= hf_version_view_tags)
-          geniods.push_back(geniod_params{ tx, n_vouts, txidx });
-        else
-          tpool.submit(&output_waiter, [&, n_vouts, txidx](){ geniod(tx, n_vouts, txidx); }, true);
-      }
-    }
-    ++txidx;
-    for (size_t j = 0; j < parsed_blocks[i].txes.size(); ++j)
-    {
-      THROW_WALLET_EXCEPTION_IF(txidx >= tx_cache_data.size(), error::wallet_internal_error, "txidx out of range");
-      if (parsed_blocks[i].block.major_version >= hf_version_view_tags)
-        geniods.push_back(geniod_params{ parsed_blocks[i].txes[j], parsed_blocks[i].txes[j].vout.size(), txidx });
-      else
-        tpool.submit(&output_waiter, [&, i, j, txidx](){ geniod(parsed_blocks[i].txes[j], parsed_blocks[i].txes[j].vout.size(), txidx); }, true);
-      ++txidx;
-    }
-  }
-  THROW_WALLET_EXCEPTION_IF(txidx != tx_cache_data.size(), error::wallet_internal_error, "txidx did not reach expected value");
-
-  // View tags significantly speed up the geniod function that determines if an output belongs to the account.
-  // Because the speedup is so large, the overhead from submitting individual geniods to the thread pool eats into
-  // the benefit of executing in parallel. So to maximize the benefit from threads when view tags are enabled,
-  // the wallet starts submitting geniod function calls to the thread pool in batches of size GENIOD_BATCH_SIZE.
-  if (geniods.size())
-  {
-    size_t GENIOD_BATCH_SIZE = 100;
-    size_t num_batch_txes = 0;
-    size_t batch_start = 0;
-    while (batch_start < geniods.size())
-    {
-      size_t batch_end = std::min(batch_start + GENIOD_BATCH_SIZE, geniods.size());
-      THROW_WALLET_EXCEPTION_IF(batch_end < batch_start, error::wallet_internal_error, "Thread batch end overflow");
-      tpool.submit(&output_waiter, [&geniods, &geniod, batch_start, batch_end]() {
-        for (size_t i = batch_start; i < batch_end; ++i)
-        {
-          const geniod_params &gp = geniods[i];
-          geniod(gp.tx, gp.n_outs, gp.txidx);
-        }
-      }, true);
-      num_batch_txes += batch_end - batch_start;
-      batch_start = batch_end;
-    }
-    THROW_WALLET_EXCEPTION_IF(num_batch_txes != geniods.size(), error::wallet_internal_error, "txes batched for thread pool did not reach expected value");
-  }
-  THROW_WALLET_EXCEPTION_IF(!output_waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-
-  hwdev.set_mode(hw::device::NONE);
-
-  size_t current_index = start_height;
-  size_t tx_cache_data_offset = 0;
-  for (size_t i = 0; i < blocks.size(); ++i)
-  {
-    const crypto::hash &bl_id = parsed_blocks[i].hash;
-    const cryptonote::block &bl = parsed_blocks[i].block;
-
-    if(current_index >= m_blockchain.size())
-    {
-      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, output_tracker_cache);
-      ++blocks_added;
-    }
-    else if(bl_id != m_blockchain[current_index])
-    {
-      //split detected here !!!
-      THROW_WALLET_EXCEPTION_IF(current_index == start_height, error::wallet_internal_error,
-        "wrong daemon response: split starts from the first block in response " + string_tools::pod_to_hex(bl_id) +
-        " (height " + std::to_string(start_height) + "), local block id at this height: " +
-        string_tools::pod_to_hex(m_blockchain[current_index]));
-
-      const uint64_t reorg_depth = m_blockchain.size() - current_index;
-      THROW_WALLET_EXCEPTION_IF(reorg_depth > m_max_reorg_depth, error::reorg_depth_error,
-        tr("reorg exceeds maximum allowed depth, use 'set max-reorg-depth N' to allow it, reorg depth: ") +
-        std::to_string(reorg_depth));
-
-      handle_reorg(current_index, output_tracker_cache);
-      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, output_tracker_cache);
+      MERROR("Failed to sync the tree, the wallet may now be in a corrupt state");
     }
     else
     {
-      LOG_PRINT_L2("Block is already in blockchain: " << string_tools::pod_to_hex(bl_id));
+      LOG_PRINT_L2("Caught an error in the scanner, restoring the tree cache");
+
+      // Finish growing the cache with the state change. We skip shrinking the
+      // cache to the reorg depth in case we need to revert the tree to an
+      // earlier block below.
+      m_tree_cache.grow_cache(tree_sync_start_params.start_block_idx,
+        new_block_hashes,
+        std::move(tree_cache_state_change),
+        true/*skip_shrink_to_reorg_depth*/);
+
+      // We had an error in the scanner. Next time the scanner runs, it starts
+      // from where it left off. We need to make sure the scanner state matches
+      // the tree sync state, so that they start from the same place. Thus, we
+      // pop from the tree sync cache until they've synced the same # of blocks.
+      // The reason we call grow_cache first is because it is faster/simpler
+      // to add the tree elems in memory first and then remove them.
+      if (m_tree_cache.n_synced_blocks() > m_blockchain.size())
+      {
+        crypto::hash m_blockchain_top_hash;
+        const uint64_t m_blockchain_top_block_idx = get_top_synced_block(m_blockchain, m_blockchain_top_hash);
+        THROW_WALLET_EXCEPTION_IF(!m_tree_cache.pop_to_block(m_blockchain_top_block_idx, m_blockchain_top_hash),
+          error::wallet_internal_error, "Failed to pop blocks from tree cache");
+      }
+
+      // We make sure to call this *after* in case the cache still has more
+      // elems than the reorg depth. We don't call it *before*
+      // (or inside grow_cache) because we may have needed to revert the tree
+      // back to a block before the reorg depth when popping above.
+      m_tree_cache.shrink_to_reorg_depth();
+
+      LOG_PRINT_L2("Finished restoring the tree cache");
     }
-    ++current_index;
-    tx_cache_data_offset += 1 + parsed_blocks[i].txes.size();
+
+    assert_top_block_match(m_blockchain, m_tree_cache);
+
+    std::rethrow_exception(std::current_exception());
+    return;
   }
+
+  // Now that we've processed all received outputs, call grow_cache
+  // to save the elems we need from the tree, and get rid of the rest of the
+  // tree elems we no longer need.
+  LOG_PRINT_L2("Building the tree...");
+  THROW_WALLET_EXCEPTION_IF(!tree_sync_blocks_waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
+  LOG_PRINT_L2("Done waiting on tree build");
+  m_tree_cache.grow_cache(tree_sync_start_params.start_block_idx, new_block_hashes, std::move(tree_cache_state_change));
+  LOG_PRINT_L2("Done growing the tree cache");
+
+  assert_top_block_match(m_blockchain, m_tree_cache);
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::refresh(bool trusted_daemon)
@@ -3672,29 +4142,17 @@ void check_block_hard_fork_version(cryptonote::network_type nettype, uint8_t hf_
   daemon_is_outdated = height < start_height || height >= end_height;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::pull_and_parse_next_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, std::list<crypto::hash> &short_chain_history, const std::vector<cryptonote::block_complete_entry> &prev_blocks, const std::vector<parsed_block> &prev_parsed_blocks, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<parsed_block> &parsed_blocks, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, bool &last, bool &error, std::exception_ptr &exception)
+void wallet2::pull_and_parse_next_blocks(bool check_pool, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<parsed_block> &parsed_blocks, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, crypto::hash &top_hash, bool &error, std::exception_ptr &exception)
 {
   error = false;
-  last = false;
   exception = NULL;
 
   try
   {
-    drop_from_short_history(short_chain_history, 3);
-
-    THROW_WALLET_EXCEPTION_IF(prev_blocks.size() != prev_parsed_blocks.size(), error::wallet_internal_error, "size mismatch");
-
-    // prepend the last 3 blocks, should be enough to guard against a block or two's reorg
-    auto s = std::next(prev_parsed_blocks.rbegin(), std::min((size_t)3, prev_parsed_blocks.size())).base();
-    for (; s != prev_parsed_blocks.end(); ++s)
-    {
-      short_chain_history.push_front(s->hash);
-    }
-
     // pull the new blocks
     std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> o_indices;
-    uint64_t current_height;
-    pull_blocks(first, try_incremental, start_height, blocks_start_height, short_chain_history, blocks, o_indices, current_height, process_pool_txs);
+    boost::optional<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::init_tree_sync_data_t> init_tree_sync_data;
+    pull_blocks(check_pool, blocks_start_height, short_chain_history, blocks, o_indices, top_hash, process_pool_txs, init_tree_sync_data);
     THROW_WALLET_EXCEPTION_IF(blocks.size() != o_indices.size(), error::wallet_internal_error, "Mismatched sizes of blocks and o_indices");
 
     boost::mutex error_lock;
@@ -3749,7 +4207,46 @@ void wallet2::pull_and_parse_next_blocks(bool first, bool try_incremental, uint6
       }
     }
     THROW_WALLET_EXCEPTION_IF(!waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-    last = !blocks.empty() && cryptonote::get_block_height(parsed_blocks.back().block) + 1 == current_height;
+
+    // Ensure lined up tx counts
+    for (size_t i = 0; i < blocks.size(); ++i)
+    {
+      THROW_WALLET_EXCEPTION_IF(parsed_blocks[i].txes.size() != parsed_blocks[i].block.tx_hashes.size(),
+          error::wallet_internal_error, "Mismatched parsed_blocks[i].txes.size() and parsed_blocks[i].block.tx_hashes.size()");
+    }
+
+    // Ensure matching parent block hashes
+    crypto::hash prev_block_id = (blocks.size() > 0) ? parsed_blocks.front().block.hash : crypto::hash{};
+    for (size_t i = 1; i < blocks.size(); ++i)
+    {
+      THROW_WALLET_EXCEPTION_IF(prev_block_id != parsed_blocks[i].block.prev_id, error::wallet_internal_error,
+          "Parent block hash mismatch at height " + std::to_string(blocks_start_height + i) +
+          ": expected " + string_tools::pod_to_hex(prev_block_id) +
+          ", but received a new block with prev_id " + string_tools::pod_to_hex(parsed_blocks[i].block.prev_id));
+      prev_block_id = parsed_blocks[i].hash;
+    }
+
+    if (init_tree_sync_data)
+    {
+      // Initialize local tree cache
+      const uint64_t init_block_idx = init_tree_sync_data->init_block_idx;
+      const crypto::hash &init_block_hash = init_tree_sync_data->init_block_hash;
+      MINFO("Initializing tree at block " << init_block_idx << " with block hash " << init_block_hash);
+
+      // Make sure m_blockchain is in expected state
+      THROW_WALLET_EXCEPTION_IF(m_blockchain.size() != (init_block_idx+1), error::wallet_internal_error, "expected m_blockchain.size() == (init_block_idx+1)");
+      THROW_WALLET_EXCEPTION_IF(!m_blockchain.is_in_bounds(init_block_idx), error::wallet_internal_error, "init block out of bounds");
+      THROW_WALLET_EXCEPTION_IF(m_blockchain[init_block_idx] != init_block_hash, error::wallet_internal_error, "init hash mismatch in m_blockchain");
+
+      // Initialize tree cache
+      fcmp_pp::curve_trees::OutsByLastLockedBlock locked_outputs;
+      for (auto &lo : init_tree_sync_data->locked_outputs)
+        locked_outputs[lo.last_locked_block] = std::move(lo.outputs.to_outputs_vec());
+
+      m_tree_cache.init(init_block_idx, init_block_hash, init_tree_sync_data->n_leaf_tuples, init_tree_sync_data->last_path, locked_outputs);
+
+      assert_top_block_match(m_blockchain, m_tree_cache);
+    }
   }
   catch(...)
   {
@@ -3919,48 +4416,52 @@ void wallet2::process_unconfirmed_transfer(bool incremental, const crypto::hash 
 // simplewallet does NOT update the pool info during automatic refresh to avoid disturbing interactive
 // messages and prompts. When it finally calls this method here "to catch up" so to say we can't use
 // incremental update anymore, because with that we might miss some txs altogether.
-void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &process_txs, bool refreshed, bool try_incremental)
+void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &process_txs)
 {
   process_txs.clear();
   if (m_background_syncing)
     return;
-  uint64_t pool_info_query_time;
+
+  // Synchronize access since this can modify state the refresh loop can modify too
+  boost::lock_guard refresh_lock(m_refresh_mutex);
+
+  // We aren't calling this from the refresh loop (makes sure NOT to remove txs that disappear from the pool)
+  const bool refreshed = false;
+
+  // Incremental was added in RPC v3.13
+  // https://github.com/monero-project/monero/blob/v0.18.3.0/src/rpc/core_rpc_server_commands_defs.h#L90-L91
+  // https://github.com/monero-project/monero/blob/v0.18.3.0/src/rpc/core_rpc_server_commands_defs.h#L169
+  if (m_rpc_version < MAKE_CORE_RPC_VERSION(3, 13))
+  {
+    // Use the old approach
+    update_pool_state_by_pool_query(process_txs, refreshed);
+    return;
+  }
+
+  // We are connected to a daemon that supports giving back pool data with the 'getblocks' call,
+  // thus use that, to get the chance to work incrementally and to keep working incrementally;
+  // 'POOL_ONLY' was created to support this case
+  cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request req = AUTO_VAL_INIT(req);
+  cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response res = AUTO_VAL_INIT(res);
+  req.requested_info = COMMAND_RPC_GET_BLOCKS_FAST::POOL_ONLY;
+  req.prune = true;
+
+  // We want to see the latest pool state in this function. The main refresh loop must use
+  // m_pool_info_query_time **always** in case there are removed txs that the main loop
+  // needs to handle. This function can use the latest state.
+  req.pool_info_since = std::max(m_pool_info_query_time, m_secondary_pool_info_query_time);
+
   {
     const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
-    pool_info_query_time = m_pool_info_query_time;
+    bool r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout);
+    THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
+    THROW_WALLET_EXCEPTION_IF(res.pool_info_extent == COMMAND_RPC_GET_BLOCKS_FAST::NONE, error::wallet_internal_error,
+      "getblocks.bin returned none pool info extent");
   }
-  bool updated = false;
-  if (pool_info_query_time != 0 && try_incremental)
-  {
-    // We are connected to a daemon that supports giving back pool data with the 'getblocks' call,
-    // thus use that, to get the chance to work incrementally and to keep working incrementally;
-    // 'POOL_ONLY' was created to support this case
-    cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request req = AUTO_VAL_INIT(req);
-    cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response res = AUTO_VAL_INIT(res);
 
-    req.requested_info = COMMAND_RPC_GET_BLOCKS_FAST::POOL_ONLY;
-    req.prune = true;
-
-    {
-      const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
-      req.pool_info_since = m_pool_info_query_time;
-      bool r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout);
-      THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
-      if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
-        m_pool_info_query_time = res.daemon_time;
-    }
-
-    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
-    {
-      process_pool_info_extent(res, process_txs, refreshed);
-      updated = true;
-    }
-    // We SHOULD get pool data here, but if for some crazy reason we don't fall back to the "old" method
-  }
-  if (!updated)
-  {
-    update_pool_state_by_pool_query(process_txs, refreshed);
-  }
+  // Set the secondary here so that we can reuse the secondary in this function ONLY
+  m_secondary_pool_info_query_time = res.daemon_time;
+  process_pool_info_extent(res, process_txs, refreshed);
 }
 //----------------------------------------------------------------------------------------------------
 // This is the "old" way of updating the pool with separate queries to get the pool content, used before
@@ -4156,80 +4657,6 @@ void wallet2::process_pool_state(const std::vector<std::tuple<cryptonote::transa
   MTRACE("process_pool_state end");
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::fast_refresh(uint64_t stop_height, uint64_t &blocks_start_height, std::list<crypto::hash> &short_chain_history, bool force, uint64_t max_pulls)
-{
-  std::vector<crypto::hash> hashes;
-  uint64_t num_pulls = 0;
-
-  const uint64_t checkpoint_height = (stop_height < 1000) ? 0 : m_checkpoints.get_nearest_checkpoint_height(stop_height);
-  if ((stop_height > checkpoint_height && m_blockchain.size()-1 < checkpoint_height) && !force)
-  {
-    // we will drop all these, so don't bother getting them
-    uint64_t missing_blocks = checkpoint_height - m_blockchain.size();
-    while (missing_blocks-- > 0)
-      m_blockchain.push_back(crypto::null_hash); // maybe a bit suboptimal, but deque won't do huge reallocs like vector
-    m_blockchain.push_back(m_checkpoints.get_points().at(checkpoint_height));
-    m_blockchain.trim(checkpoint_height);
-    short_chain_history.clear();
-    get_short_chain_history(short_chain_history);
-  }
-
-  size_t current_index = m_blockchain.size();
-  while(refresh_running() && current_index < stop_height)
-  {
-    if (max_pulls > 0 && num_pulls++ >= max_pulls)
-      return false; // pull budget reached, caller may resume on a later call
-    pull_hashes(0, blocks_start_height, short_chain_history, hashes);
-    if (hashes.size() <= 3)
-      return true;
-    if (blocks_start_height < m_blockchain.offset())
-    {
-      MERROR("Blocks start before blockchain offset: " << blocks_start_height << " " << m_blockchain.offset());
-      return true;
-    }
-    if (blocks_start_height > m_blockchain.size())
-    {
-      MERROR("Blocks start after the end of the hash chain: " << blocks_start_height << " " << m_blockchain.size());
-      return true;
-    }
-    current_index = blocks_start_height;
-    if (hashes.size() + current_index < stop_height) {
-      drop_from_short_history(short_chain_history, 3);
-      std::vector<crypto::hash>::iterator right = hashes.end();
-      // prepend 3 more
-      for (int i = 0; i<3; i++) {
-        right--;
-        short_chain_history.push_front(*right);
-      }
-    }
-    for(auto& bl_id: hashes)
-    {
-      if(current_index >= m_blockchain.size())
-      {
-        if (!(current_index % 1024))
-          LOG_PRINT_L2( "Skipped block by height: " << current_index);
-        m_blockchain.push_back(bl_id);
-
-        if (0 != m_callback)
-        { // FIXME: this isn't right, but simplewallet just logs that we got a block.
-          cryptonote::block dummy;
-          m_callback->on_new_block(current_index, dummy);
-        }
-      }
-      else if(bl_id != m_blockchain[current_index])
-      {
-        //split detected here !!!
-        return true;
-      }
-      ++current_index;
-      if (current_index >= stop_height)
-        return true;
-    }
-  }
-  return true;
-}
-
-
 bool wallet2::add_address_book_row(const cryptonote::account_public_address &address, const crypto::hash8 *payment_id, const std::string &description, bool is_subaddress)
 {
   wallet2::address_book_row a;
@@ -4272,19 +4699,21 @@ bool wallet2::delete_address_book_row(std::size_t row_id) {
 }
 
 //----------------------------------------------------------------------------------------------------
-std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> wallet2::create_output_tracker_cache() const
+std::map<std::pair<uint64_t, uint64_t>, size_t> wallet2::create_output_tracker_cache() const
 {
-  std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> cache{new std::map<std::pair<uint64_t, uint64_t>, size_t>()};
+  std::map<std::pair<uint64_t, uint64_t>, size_t> cache;
   for (size_t i = 0; i < m_transfers.size(); ++i)
   {
     const transfer_details &td = m_transfers[i];
-    (*cache)[std::make_pair(td.is_rct() ? 0 : td.amount(), td.m_global_output_index)] = i;
+    cache[std::make_pair(td.is_rct() ? 0 : td.amount(), td.m_global_output_index)] = i;
   }
   return cache;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blocks_fetched, bool& received_money, bool check_pool, bool try_incremental, uint64_t max_blocks)
+void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blocks_fetched, bool& received_money, bool check_pool, uint64_t max_blocks)
 {
+  boost::lock_guard refresh_lock(m_refresh_mutex);
+
   if (m_offline)
   {
     blocks_fetched = 0;
@@ -4314,42 +4743,17 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
   uint64_t blocks_start_height;
   std::vector<cryptonote::block_complete_entry> blocks;
   std::vector<parsed_block> parsed_blocks;
+  crypto::hash top_hash;
   // TODO moneromooo-monero says this about the "refreshed" variable:
   // "I had to reorder some code to fix... a timing info leak IIRC. In turn, this undid something I had fixed before, ... a subtle race condition with the txpool.
   // It was pretty subtle IIRC, and so I needed time to think about how to refix it after the move, and I never got to it."
   // https://github.com/monero-project/monero/pull/6097
   // bool refreshed = false;
-  std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> output_tracker_cache;
+  std::map<std::pair<uint64_t, uint64_t>, size_t> output_tracker_cache;
   hw::device &hwdev = m_account.get_device();
 
   // pull the first set of blocks
-  get_short_chain_history(short_chain_history, (m_first_refresh_done || trusted_daemon) ? 1 : FIRST_REFRESH_GRANULARITY);
   m_run.store(true, std::memory_order_relaxed);
-  if (start_height > m_blockchain.size() || m_refresh_from_block_height > m_blockchain.size() || m_skip_to_height > m_blockchain.size()) {
-    if (!start_height)
-      start_height = std::max(m_refresh_from_block_height, m_skip_to_height);;
-    // we can shortcut by only pulling hashes up to the start_height
-    const uint64_t pre_hashes_height = m_blockchain.size();
-    const uint64_t max_pulls = max_blocks == std::numeric_limits<uint64_t>::max() ? 0 : MAX_HASH_PULLS_PER_REFRESH;
-    if (!fast_refresh(start_height, blocks_start_height, short_chain_history, false, max_pulls))
-    {
-      // pull budget reached before start_height, report hashes added and resume on next call
-      blocks_fetched = m_blockchain.size() - pre_hashes_height;
-      return;
-    }
-    // regenerate the history now that we've got a full set of hashes
-    short_chain_history.clear();
-    get_short_chain_history(short_chain_history, (m_first_refresh_done || trusted_daemon) ? 1 : FIRST_REFRESH_GRANULARITY);
-    start_height = 0;
-    // and then fall through to regular refresh processing
-  }
-
-  // If stop() is called during fast refresh we don't need to continue
-  if(!refresh_running())
-    return;
-  // always reset start_height to 0 to force short_chain_ history to be used on
-  // subsequent pulls in this refresh.
-  start_height = 0;
 
   const epee::scope_guard keys_reencryptor([&, this]() {
     m_encrypt_keys_after_refresh.reset();
@@ -4382,64 +4786,54 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
     uint64_t next_blocks_start_height;
     std::vector<cryptonote::block_complete_entry> next_blocks;
     std::vector<parsed_block> next_parsed_blocks;
+    crypto::hash cur_top_hash;
     bool error;
     std::exception_ptr exception;
+    uint64_t start_parsed_block_i;
+    std::list<crypto::hash> short_chain_history;
+    added_blocks = 0;
+    const bool do_pool_check = first && check_pool && !m_background_syncing;
     try
     {
+      if (first)
+      {
+        // If the manually set m_refresh_from_block_height is higher than our current sync height, then we may want to
+        // start refresh from that height
+        if (!this->bump_refresh_start_height(start_height, trusted_daemon))
+          return;
+        output_tracker_cache = create_output_tracker_cache();
+      }
+      else
+      {
+        // Check for a reorg, and handle popping blocks if we detect one.
+        // Then return the local index we're supposed to start processing blocks from.
+        start_parsed_block_i = this->check_and_handle_reorg(blocks_start_height, top_hash, parsed_blocks, output_tracker_cache);
+      }
+
       // pull the next set of blocks while we're processing the current one
       error = false;
       exception = NULL;
       next_blocks.clear();
       next_parsed_blocks.clear();
-      added_blocks = 0;
-      if (!first && blocks.empty())
-      {
-        m_node_rpc_proxy.set_height(m_blockchain.size());
-        break;
-      }
       if (!last)
-        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(first, try_incremental, start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, process_pool_txs, last, error, exception);});
+      {
+        // Prepare the short chain history we'll use to fetch the next set of contiguous blocks
+        short_chain_history = first
+          ? prepare_first_short_chain_history(m_first_refresh_done, trusted_daemon, m_blockchain)
+          : prepare_next_short_chain_history(blocks_start_height, start_parsed_block_i, parsed_blocks, m_max_reorg_depth, m_blockchain);
+
+        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(do_pool_check, next_blocks_start_height, short_chain_history, next_blocks, next_parsed_blocks, process_pool_txs, cur_top_hash, error, exception);});
+      }
 
       if (!first)
       {
         try
         {
-          process_parsed_blocks(blocks_start_height, blocks, parsed_blocks, added_blocks, output_tracker_cache.get());
-        }
-        catch (const tools::error::out_of_hashchain_bounds_error&)
-        {
-          waiter.wait();
-          MINFO("Daemon claims next refresh block is out of hash chain bounds, resetting hash chain");
-          cryptonote::block b;
-          generate_genesis(b);
-          hashchain original_blockchain(std::move(m_blockchain));
-          try
-          {
-            const uint64_t stop_height = original_blockchain.offset();
-            m_blockchain.clear();
-            m_blockchain.push_back(get_block_hash(b));
-            short_chain_history.clear();
-            get_short_chain_history(short_chain_history);
-            fast_refresh(stop_height, blocks_start_height, short_chain_history, true);
-            THROW_WALLET_EXCEPTION_IF((m_blockchain.size() == stop_height || (m_blockchain.size() == 1 && stop_height == 0) ? false : true), error::wallet_internal_error, "Unexpected hashchain size");
-            THROW_WALLET_EXCEPTION_IF(m_blockchain.offset() != 0, error::wallet_internal_error, "Unexpected hashchain offset");
-            for (size_t i = m_blockchain.size(); i < original_blockchain.size(); ++i)
-              m_blockchain.push_back(original_blockchain[i]);
-            short_chain_history.clear();
-            get_short_chain_history(short_chain_history);
-            start_height = stop_height;
-          }
-          catch (...)
-          {
-            m_blockchain = std::move(original_blockchain);
-            throw;
-          }
-          throw std::runtime_error(""); // loop again
+          process_parsed_blocks(blocks_start_height, start_parsed_block_i, blocks, parsed_blocks, added_blocks, output_tracker_cache);
         }
         catch (const std::exception &e)
         {
-          waiter.wait();
-          MERROR("Error parsing blocks: " << e.what());
+          MERROR("Error processing parsed blocks: " << e.what());
           exception = std::current_exception();
           error = true;
         }
@@ -4458,23 +4852,23 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
 
       m_has_ever_refreshed_from_node = true;
 
-      if(!first && blocks_start_height == next_blocks_start_height)
+      if(last)
       {
+        crypto::hash top_synced_hash;
+        get_top_synced_block(m_blockchain, top_synced_hash);
+        THROW_WALLET_EXCEPTION_IF(top_synced_hash != top_hash, error::wallet_internal_error, "local top hash should equal chain top hash");
         m_node_rpc_proxy.set_height(m_blockchain.size());
         break;
       }
 
       first = false;
-
-      // if we've got at least 10 blocks to refresh, assume we're starting
-      // a long refresh, and setup a tracking output cache if we need to
-      if (m_track_uses && (!output_tracker_cache || output_tracker_cache->empty()) && next_blocks.size() >= 10)
-        output_tracker_cache = create_output_tracker_cache();
+      last = next_parsed_blocks.empty() || next_parsed_blocks.back().block.hash == cur_top_hash;
 
       // switch to the new blocks from the daemon
       blocks_start_height = next_blocks_start_height;
       blocks = std::move(next_blocks);
       parsed_blocks = std::move(next_parsed_blocks);
+      top_hash = cur_top_hash;
     }
     catch (const tools::error::password_needed&)
     {
@@ -4487,10 +4881,10 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
       THROW_WALLET_EXCEPTION_IF(!waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
       throw;
     }
-    catch (const error::reorg_depth_error&)
+    catch (const error::reorg_depth_error&e)
     {
       THROW_WALLET_EXCEPTION_IF(!waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-      throw;
+      THROW_WALLET_EXCEPTION(error::needs_rescan, e.what() + std::string(". "));
     }
     catch (const error::incorrect_fork_version&)
     {
@@ -4501,18 +4895,15 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
     {
       blocks_fetched += added_blocks;
       THROW_WALLET_EXCEPTION_IF(!waiter.wait(), error::wallet_internal_error, "Exception in thread pool");
-      if (check_pool)
+      if (do_pool_check)
         reset_pool_info_query_time();
       if(try_count < 3)
       {
         LOG_PRINT_L1("Another try pull_blocks (try_count=" << try_count << ")...");
         first = true;
         last = false;
-        start_height = 0;
         blocks.clear();
         parsed_blocks.clear();
-        short_chain_history.clear();
-        get_short_chain_history(short_chain_history, 1);
         ++try_count;
       }
       else
@@ -4607,7 +4998,7 @@ bool wallet2::get_rct_distribution(uint64_t &start_height, std::vector<uint64_t>
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
+wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> &output_tracker_cache)
 {
   LOG_PRINT_L0("Detaching blockchain on height " << height);
   detached_blockchain_data dbd;
@@ -4639,9 +5030,6 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
       ++it;
   }
 
-  if (output_tracker_cache)
-    output_tracker_cache->clear();
-
   auto it = std::find_if(m_transfers.begin(), m_transfers.end(), [&](const transfer_details& td){return td.m_block_height >= height;});
   size_t i_start = it - m_transfers.begin();
 
@@ -4667,6 +5055,9 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
     dbd.detached_tx_hashes.insert(std::move(m_transfers[i].m_txid));
   MDEBUG(transfers_detached << " transfers detached / expected " << dbd.detached_tx_hashes.size());
   m_transfers.erase(it, m_transfers.end());
+
+  // the output tracker cache depends upon m_transfers, which was just mangled above
+  output_tracker_cache = create_output_tracker_cache();
 
   uint64_t blocks_detached = 0;
   dbd.original_chain_size = m_blockchain.size();
@@ -4706,7 +5097,7 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
   return dbd;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::handle_reorg(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
+void wallet2::handle_reorg(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> &output_tracker_cache)
 {
   // size  1 2 3 4 5 6 7 8 9
   // block 0 1 2 3 4 5 6 7 8
@@ -4758,6 +5149,7 @@ bool wallet2::clear()
   reset_pool_info_query_time();
   m_skip_to_height = 0;
   m_background_sync_data = background_sync_data_t{};
+  m_tree_cache.clear();
   return true;
 }
 //----------------------------------------------------------------------------------------------------
@@ -4777,11 +5169,7 @@ void wallet2::clear_soft(bool keep_key_images)
   reset_pool_info_query_time();
   m_skip_to_height = 0;
   m_background_sync_data = background_sync_data_t{};
-
-  cryptonote::block b;
-  generate_genesis(b);
-  m_blockchain.push_back(get_block_hash(b));
-  m_last_block_reward = cryptonote::get_outs_money_amount(b.miner_tx);
+  setup_new_blockchain(false);
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::clear_user_data()
@@ -5795,13 +6183,16 @@ void wallet2::decrypt_keys(const epee::wipeable_string &password)
   decrypt_keys(key);
 }
 
-void wallet2::setup_new_blockchain()
+void wallet2::setup_new_blockchain(const bool add_subaddr_account)
 {
+  m_blockchain.clear();
   cryptonote::block b;
   generate_genesis(b);
   m_blockchain.push_back(get_block_hash(b));
   m_last_block_reward = cryptonote::get_outs_money_amount(b.miner_tx);
-  add_subaddress_account(tr("Primary account"));
+  m_tree_cache.clear();
+  if (add_subaddr_account)
+    add_subaddress_account(tr("Primary account"));
 }
 
 void wallet2::create_keys_file(const std::string &wallet_, bool watch_only, const epee::wipeable_string &password, bool create_address_file)
@@ -6780,61 +7171,43 @@ bool wallet2::check_hard_fork_version(cryptonote::network_type nettype, const st
   const hardfork_t *wallet_hard_forks = nettype == TESTNET ? testnet_hard_forks
     : nettype == STAGENET ? stagenet_hard_forks : mainnet_hard_forks;
 
+  // FCMP++ compatible wallet must point to FCMP++ compatible daemon to sync the tree
+  if (daemon_hard_forks.empty() || daemon_hard_forks.back().first < HF_VERSION_FCMP_PLUS_PLUS)
+  {
+    if (daemon_is_outdated)
+      *daemon_is_outdated = true;
+    return false;
+  }
+
   // First check if wallet or daemon is outdated (whether either are unaware of
   // a hard fork). Then check if fork has passed rendering versions incompatible
-  if (daemon_hard_forks.size() > 0)
+  bool daemon_outdated = daemon_hard_forks.size() < wallet_num_hard_forks;
+  bool wallet_outdated = daemon_hard_forks.size() > wallet_num_hard_forks;
+
+  if (daemon_is_outdated)
+    *daemon_is_outdated = daemon_outdated;
+  if (wallet_is_outdated)
+    *wallet_is_outdated = wallet_outdated;
+
+  if (daemon_outdated)
   {
-    bool daemon_outdated = daemon_hard_forks.size() < wallet_num_hard_forks;
-    bool wallet_outdated = daemon_hard_forks.size() > wallet_num_hard_forks;
+    uint64_t daemon_missed_fork_height = wallet_hard_forks[daemon_hard_forks.size()].height;
 
-    if (daemon_is_outdated)
-      *daemon_is_outdated = daemon_outdated;
-    if (wallet_is_outdated)
-      *wallet_is_outdated = wallet_outdated;
-
-    if (daemon_outdated)
-    {
-      uint64_t daemon_missed_fork_height = wallet_hard_forks[daemon_hard_forks.size()].height;
-
-      // If the daemon missed the fork, then technically it is no longer part of
-      // the Monero network. Don't connect.
-      bool daemon_missed_fork = height >= daemon_missed_fork_height || target_height >= daemon_missed_fork_height;
-      if (daemon_missed_fork)
-        return false;
-    }
-    else if (wallet_outdated)
-    {
-      uint64_t wallet_missed_fork_height = daemon_hard_forks[wallet_num_hard_forks].second;
-
-      // If the wallet missed the fork, then technically it is no longer able
-      // to communicate with the Monero network. Don't connect.
-      bool wallet_missed_fork = height >= wallet_missed_fork_height || target_height >= wallet_missed_fork_height;
-      if (wallet_missed_fork)
-        return false;
-    }
+    // If the daemon missed the fork, then technically it is no longer part of
+    // the Monero network. Don't connect.
+    bool daemon_missed_fork = height >= daemon_missed_fork_height || target_height >= daemon_missed_fork_height;
+    if (daemon_missed_fork)
+      return false;
   }
-  else
+  else if (wallet_outdated)
   {
-    // Non-updated daemons won't return daemon_hard_forks in response to
-    // get_version. Fall back to extra call to get_hard_fork_info by version.
-    uint64_t daemon_fork_height;
-    get_hard_fork_info(wallet_num_hard_forks-1/* wallet expects "double fork" pattern */, daemon_fork_height);
-    bool daemon_outdated = daemon_fork_height == std::numeric_limits<uint64_t>::max();
+    uint64_t wallet_missed_fork_height = daemon_hard_forks[wallet_num_hard_forks].second;
 
-    if (daemon_is_outdated)
-      *daemon_is_outdated = daemon_outdated;
-
-    if (daemon_outdated)
-    {
-      uint64_t daemon_missed_fork_height = wallet_hard_forks[wallet_num_hard_forks-2].height;
-      bool daemon_missed_fork = height >= daemon_missed_fork_height || target_height >= daemon_missed_fork_height;
-      if (daemon_missed_fork)
-        return false;
-    }
-
-    // Don't need to check if wallet is outdated here because the daemons updated
-    // for a future hard fork will serve daemon_hard_forks above. The check for
-    // an outdated wallet is done above using daemon_hard_forks.
+    // If the wallet missed the fork, then technically it is no longer able
+    // to communicate with the Monero network. Don't connect.
+    bool wallet_missed_fork = height >= wallet_missed_fork_height || target_height >= wallet_missed_fork_height;
+    if (wallet_missed_fork)
+      return false;
   }
 
   return true;
@@ -6895,6 +7268,9 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
     THROW_WALLET_EXCEPTION_IF(true, error::file_read_error, "failed to load keys from buffer");
   }
 
+  // We may have loaded a max reorg depth different than the default
+  m_tree_cache.set_max_reorg_depth(m_max_reorg_depth);
+
   wallet_keys_unlocker unlocker(*this, &password);
 
   //keys loaded ok!
@@ -6928,8 +7304,6 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
   {
     check_genesis(genesis_hash);
   }
-
-  trim_hashchain();
 
   if (get_num_subaddress_accounts() == 0)
     add_subaddress_account(tr("Primary account"));
@@ -7177,40 +7551,6 @@ void wallet2::process_background_cache_on_open()
   }
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::trim_hashchain()
-{
-  uint64_t height = m_checkpoints.get_max_height();
-
-  for (const transfer_details &td: m_transfers)
-    if (td.m_block_height < height)
-      height = td.m_block_height;
-
-  if (!m_blockchain.empty() && m_blockchain.size() == m_blockchain.offset())
-  {
-    MINFO("Fixing empty hashchain");
-    try
-    {
-      cryptonote::block_header_response block_header;
-      if (m_node_rpc_proxy.get_block_header_by_height(m_blockchain.size() - 1, block_header))
-        throw std::runtime_error("Failed to request block header by height");
-      crypto::hash hash;
-      THROW_WALLET_EXCEPTION_IF(!epee::string_tools::hex_to_pod(block_header.hash, hash),
-        error::wallet_internal_error, "Daemon returned an invalid block hash");
-      m_blockchain.refill(hash);
-    }
-    catch(...)
-    {
-      MERROR("Failed to request block header from daemon, hash chain may be unable to sync till the wallet is loaded with a usable daemon");
-    }
-  }
-  if (height > 0 && m_blockchain.size() > height)
-  {
-    --height;
-    MDEBUG("trimming to " << height << ", offset " << m_blockchain.offset());
-    m_blockchain.trim(height);
-  }
-}
-//----------------------------------------------------------------------------------------------------
 void wallet2::check_genesis(const crypto::hash& genesis_hash) const {
   std::string what("Genesis block mismatch. You probably use wallet without testnet (or stagenet) flag with blockchain from test (or stage) network or vice versa");
 
@@ -7230,8 +7570,6 @@ void wallet2::store()
 //----------------------------------------------------------------------------------------------------
 void wallet2::store_to(const std::string &path, const epee::wipeable_string &password, bool force_rewrite_keys)
 {
-  trim_hashchain();
-
   const bool had_old_wallet_files = !m_wallet_file.empty();
   THROW_WALLET_EXCEPTION_IF(!had_old_wallet_files && path.empty(), error::wallet_internal_error,
     "Cannot resave wallet to current file since wallet was not loaded from file to begin with");
@@ -7443,7 +7781,6 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
 //----------------------------------------------------------------------------------------------------
 boost::optional<wallet2::cache_file_data> wallet2::get_cache_file_data()
 {
-  trim_hashchain();
   try
   {
     std::stringstream oss;
@@ -14467,7 +14804,8 @@ void wallet2::process_background_cache(const background_sync_data_t &background_
   // chronological order. The background cache should contain a superset of
   // *all* the wallet's txs from after the background sync start height.
   MDEBUG("Processing " << background_sync_data.txs.size() << " background synced txs starting from height " << background_sync_data.start_height);
-  detached_blockchain_data dbd = detach_blockchain(background_sync_data.start_height);
+  auto output_tracker_cache = create_output_tracker_cache();
+  detached_blockchain_data dbd = detach_blockchain(background_sync_data.start_height, output_tracker_cache);
 
   for (const auto &bgs_tx : sorted_bgs_cache)
   {
@@ -14825,12 +15163,13 @@ std::tuple<size_t,crypto::hash,std::vector<crypto::hash>> wallet2::export_blockc
 
 void wallet2::import_blockchain(const std::tuple<size_t, crypto::hash, std::vector<crypto::hash>> &bc)
 {
+  THROW_WALLET_EXCEPTION(error::wallet_internal_error, "import_blockchain is not implemented for FCMP++");
   m_blockchain.clear();
+  // FIXME: make sure m_blockchain does not have more than max reorg depth elems
   if (std::get<0>(bc))
   {
     for (size_t n = std::get<0>(bc); n > 0; --n)
       m_blockchain.push_back(std::get<1>(bc));
-    m_blockchain.trim(std::get<0>(bc));
   }
   for (auto const &b : std::get<2>(bc))
   {
@@ -14841,6 +15180,7 @@ void wallet2::import_blockchain(const std::tuple<size_t, crypto::hash, std::vect
   crypto::hash genesis_hash = get_block_hash(genesis);
   check_genesis(genesis_hash);
   m_last_block_reward = cryptonote::get_outs_money_amount(genesis.miner_tx);
+  // FIXME: the above is only checking genesis not syncing. This function also needs to import tree elems to work correctly
 }
 //----------------------------------------------------------------------------------------------------
 std::tuple<uint64_t, uint64_t, std::vector<tools::wallet2::exported_transfer_details>> wallet2::export_outputs(bool all, uint32_t start, uint32_t count) const
@@ -15651,8 +15991,10 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
     const transfer_details &td = m_transfers[n];
     if (!td.m_key_image_partial)
       continue;
+    // FIXME: background sync with multisig wallet (it's done in seraphis-migration repo PR)
     MINFO("Multisig info importing from block height " << td.m_block_height);
-    handle_reorg(td.m_block_height);
+    auto output_tracker_cache = create_output_tracker_cache();
+    handle_reorg(td.m_block_height, output_tracker_cache);
     break;
   }
 

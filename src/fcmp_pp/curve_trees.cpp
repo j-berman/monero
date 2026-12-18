@@ -502,6 +502,39 @@ static LayerExtension<C_PARENT> get_next_layer_extension(const std::unique_ptr<C
     return layer_extension;
 }
 //----------------------------------------------------------------------------------------------------------------------
+template<typename C_CHILD, typename C_PARENT>
+static typename C_PARENT::Point get_chunk_hash(const std::unique_ptr<C_CHILD> &c_child,
+    const std::unique_ptr<C_PARENT> &c_parent,
+    const std::vector<std::vector<typename C_CHILD::Point>> &child_layers,
+    const bool use_new_last_hash,
+    const typename C_CHILD::Point &new_last_hash,
+    std::size_t &c_idx_inout)
+{
+    CHECK_AND_ASSERT_THROW_MES(child_layers.size() > c_idx_inout, "high c_idx");
+    const auto &layer = child_layers[c_idx_inout];
+
+    // Collect child scalars so we can hash them
+    std::vector<typename C_PARENT::Scalar> scalars;
+    scalars.reserve(layer.size());
+
+    CHECK_AND_ASSERT_THROW_MES(!layer.empty(), "empty layer");
+    for (std::size_t i = 0; i < (layer.size() - 1); ++i)
+        scalars.emplace_back(c_child->point_to_cycle_scalar(layer[i]));
+
+    // Use the newly calculated hash from the preceding layer
+    const auto &last_hash = use_new_last_hash ? new_last_hash : layer.back();
+    scalars.emplace_back(c_child->point_to_cycle_scalar(last_hash));
+
+    // Hash scalars
+    const typename C_PARENT::Chunk chunk{scalars.data(), scalars.size()};
+    const typename C_PARENT::Point hash = get_new_parent(c_parent, chunk);
+
+    MTRACE("Hash result: " << c_parent->to_string(hash));
+
+    ++c_idx_inout;
+    return hash;
+}
+//----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // CurveTrees public member functions
 //----------------------------------------------------------------------------------------------------------------------
@@ -960,6 +993,148 @@ TreeRootShared CurveTrees<Selene, Helios>::get_tree_root_from_bytes(const std::s
     else
         return fcmp_pp::selene_tree_root(m_c1->from_bytes(tree_root));
 }
+//----------------------------------------------------------------------------------------------------------------------
+template<typename C1, typename C2>
+std::vector<crypto::ec_point_384> CurveTrees<C1, C2>::calc_hashes_from_path(
+    const typename CurveTrees<C1, C2>::Path &path,
+    const bool replace_last_hash) const
+{
+    std::vector<typename C1::Point> c1_hashes;
+    std::vector<typename C2::Point> c2_hashes;
+
+    // Cleaner refs
+    const auto &leaves = path.leaves;
+    const auto &c1_layers = path.c1_layers;
+    const auto &c2_layers = path.c2_layers;
+
+    const std::size_t n_layers = c1_layers.size() + c2_layers.size();
+    c1_hashes.reserve(1 + c1_layers.size());
+    c2_hashes.reserve(c2_layers.size());
+
+    // Initial checks
+    CHECK_AND_ASSERT_THROW_MES(!leaves.empty(),             "empty leaves");
+    CHECK_AND_ASSERT_THROW_MES(!c1_layers.empty(),          "empty c1 layers");
+    CHECK_AND_ASSERT_THROW_MES(leaves.size() <= m_c1_width, "too many leaves");
+
+    {
+        MTRACE("Hashing leaves");
+
+        // Collect leaves so we can hash them
+        std::vector<typename C1::Scalar> leaf_scalars;
+        leaf_scalars.reserve(leaves.size() * LEAF_TUPLE_SIZE);
+        for (auto &l : leaves)
+        {
+            CHECK_AND_ASSERT_THROW_MES(false, "calc_hashes_from_path: implement below for fcmp++-stage");
+            // auto leaf_tuple = output_tuple_to_leaf_tuple(l);
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.O_x));
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.O_y));
+
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.I_x));
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.I_y));
+
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.C_x));
+            // leaf_scalars.emplace_back(std::move(leaf_tuple.C_y));
+        }
+
+        // Hash the leaf chunk
+        const typename C1::Chunk leaf_chunk{leaf_scalars.data(), leaf_scalars.size()};
+        const typename C1::Point leaf_parent_hash = get_new_parent<C1>(m_c1, leaf_chunk);
+
+        c1_hashes.push_back(leaf_parent_hash);
+        MTRACE("c1 hash result: " << m_c1->to_string(c1_hashes.back()));
+    }
+
+    // Continue hashing every layer chunk until there are no more layers
+    std::size_t c1_idx = 0, c2_idx = 0;
+    for (std::size_t i = 1; i < n_layers; ++i)
+    {
+        MTRACE("Hashing layer " << i);
+        if (c1_idx == c2_idx /*c2 parent*/)
+        {
+            auto hash = get_chunk_hash(m_c1, m_c2, c1_layers, replace_last_hash, c1_hashes.back(), c1_idx);
+            c2_hashes.emplace_back(std::move(hash));
+        }
+        else
+        {
+            auto hash = get_chunk_hash(m_c2, m_c1, c2_layers, replace_last_hash, c2_hashes.back(), c2_idx);
+            c1_hashes.emplace_back(std::move(hash));
+        }
+    }
+
+    // Collect hashes
+    std::vector<crypto::ec_point_384> hashes;
+    hashes.reserve(n_layers);
+    c1_idx = 0, c2_idx = 0;
+    for (std::size_t i = 0; i < n_layers; ++i)
+    {
+        if (c1_idx == c2_idx /*c1 parent*/)
+            hashes.emplace_back(m_c1->to_bytes(c1_hashes[c1_idx++]));
+        else
+            hashes.emplace_back(m_c2->to_bytes(c2_hashes[c2_idx++]));
+    }
+
+    return hashes;
+}
+
+// Explicit instantiation
+template std::vector<crypto::ec_point_384> CurveTrees<Selene, Helios>::calc_hashes_from_path(
+    const typename CurveTrees<Selene, Helios>::Path &path,
+    const bool replace_last_hash) const;
+//----------------------------------------------------------------------------------------------------------------------
+template<typename C1, typename C2>
+typename CurveTrees<C1, C2>::TreeExtension CurveTrees<C1, C2>::path_to_tree_extension(const CompressedPath &path,
+    const PathIndexes &path_idxs) const
+{
+    typename CurveTrees<C1, C2>::TreeExtension tree_extension;
+    tree_extension.leaves = ContiguousLeaves{
+            .start_idx = path_idxs.leaf_range.first,
+            .tuples    = path.leaves.to_outputs_vec()
+        };
+
+    uint8_t layer_idx = 0;
+    bool parent_is_c1 = true;
+    for (const auto &chunk : path.layer_chunks)
+    {
+        // Get the start indexes and expected size of the last chunk
+        const auto &idx_range = path_idxs.layers.at(layer_idx);
+        const uint64_t start_idx = idx_range.first;
+        const uint64_t end_idx = idx_range.second;
+
+        CHECK_AND_ASSERT_THROW_MES(end_idx > start_idx,
+            "path_to_tree_extension: unexpected end_idx <= start_idx");
+        CHECK_AND_ASSERT_THROW_MES(chunk.elems.size() == (end_idx - start_idx),
+            "path_to_tree_extension: size mismatch last chunk");
+
+        if (parent_is_c1)
+        {
+            LayerExtension<C1> layer_ext;
+            layer_ext.start_idx = start_idx;
+            layer_ext.update_existing_last_hash = false;
+            for (const auto &child : chunk.elems)
+                layer_ext.hashes.emplace_back(m_c1->from_bytes(child));
+            tree_extension.c1_layer_extensions.emplace_back(std::move(layer_ext));
+        }
+        else
+        {
+            LayerExtension<C2> layer_ext;
+            layer_ext.start_idx = start_idx;
+            layer_ext.update_existing_last_hash = false;
+            for (const auto &child : chunk.elems)
+                layer_ext.hashes.emplace_back(m_c2->from_bytes(child));
+            tree_extension.c2_layer_extensions.emplace_back(std::move(layer_ext));
+        }
+
+        ++layer_idx;
+        parent_is_c1 = !parent_is_c1;
+    }
+
+    return tree_extension;
+}
+
+// Explicit instantiation
+template CurveTrees<Selene, Helios>::TreeExtension CurveTrees<Selene, Helios>::path_to_tree_extension(
+    const CompressedPath &path,
+    const PathIndexes &path_idxs) const;
 //----------------------------------------------------------------------------------------------------------------------
 } //namespace curve_trees
 } //namespace fcmp_pp

@@ -59,7 +59,8 @@ public:
 
     static void detach_incoming(tools::wallet2 &wallet)
     {
-        wallet.detach_blockchain(1);
+        auto output_tracker_cache = wallet.create_output_tracker_cache();
+        wallet.detach_blockchain(1, output_tracker_cache);
     }
 
     static void append_block(tools::wallet2 &wallet)
@@ -69,7 +70,11 @@ public:
 
     static void trim_hashchain(tools::wallet2 &wallet, size_t height)
     {
-        wallet.m_blockchain.trim(height);
+        while (wallet.m_blockchain.size() > height)
+        {
+            CHECK_AND_ASSERT_THROW_MES(wallet.m_blockchain.is_in_bounds(height - 1), "failed trim_hashchain");
+            wallet.m_blockchain.pop_oldest();
+        }
     }
 
     static const tools::hashchain &hashchain(const tools::wallet2 &wallet)
@@ -97,6 +102,7 @@ public:
         wallet.set_refresh_from_block_height(0);
         wallet.m_first_refresh_done = true;
         wallet.m_pool_info_query_time = 1;
+        wallet.m_rpc_version = MAKE_CORE_RPC_VERSION(CORE_RPC_VERSION_MAJOR, CORE_RPC_VERSION_MINOR);
     }
 
     static const tools::wallet2::transfer_details &add_spent_output(tools::wallet2 &wallet, cryptonote::transaction &tx)
@@ -956,7 +962,7 @@ TEST(wallet_pool, retries_pool_after_standalone_processing_failure)
     w.callback(&callback);
 
     std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> txs;
-    w.update_pool_state(txs, false, true);
+    w.update_pool_state(txs);
     ASSERT_EQ(1, txs.size());
     EXPECT_THROW(w.process_pool_state(txs), tools::error::password_needed);
     EXPECT_EQ(0, wallet_pool_test::pool_query_time(w));
@@ -994,7 +1000,7 @@ TEST(wallet_pool, retries_skipped_incoming_after_pool_only_query)
     w.callback(&callback);
 
     std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> txs;
-    w.update_pool_state(txs, false, true);
+    w.update_pool_state(txs);
     ASSERT_EQ(1, txs.size());
     w.process_pool_state(txs);
     EXPECT_EQ(0, callback.pool_receipts);
@@ -1070,7 +1076,7 @@ TEST(wallet_pool, retries_incomplete_remaining_pool_transactions)
         if (mode != 0)
         {
             std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> txs;
-            w.update_pool_state(txs, true, mode == 1);
+            w.update_pool_state(txs);
             w.process_pool_state(txs);
         }
         else
@@ -1133,7 +1139,7 @@ TEST(wallet_pool, preserves_cursor_when_requested_transaction_leaves_pool)
         if (mode != 0)
         {
             std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> txs;
-            w.update_pool_state(txs, true, mode == 1);
+            w.update_pool_state(txs);
             EXPECT_TRUE(txs.empty());
             w.process_pool_state(txs);
         }

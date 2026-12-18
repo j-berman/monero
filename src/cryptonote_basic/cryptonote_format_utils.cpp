@@ -2038,8 +2038,37 @@ namespace cryptonote
     return get_default_last_locked_block_index(block_included_in_chain);
   }
   //---------------------------------------------------------------
-  bool fcmp_pp_outputs(const cryptonote::transaction &miner_tx,
-    const std::vector<std::pair<transaction, blobdata>> &txs,
+  static bool set_fcmp_pp_outputs(const cryptonote::transaction &tx,
+      const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+      std::vector<fcmp_pp::FcmpPpOutput> &outs)
+  {
+    CHECK_AND_ASSERT_MES(has_fcmp_pp_outputs(tx), false, "set_fcmp_pp_outputs: tx does not have FCMP++ outputs");
+
+    for (std::size_t i = 0; i < tx.vout.size(); ++i)
+    {
+      const auto &out = tx.vout[i];
+
+      crypto::ec_point_384 commitment;
+      CHECK_AND_ASSERT_MES(cryptonote::get_fcmp_pp_commitment(tx, i, transparent_amount_commitments, commitment),
+          false, "fcmp_pp_coinbase_outputs: failed to get tx commitment");
+
+      fcmp_pp::FcmpPpOutput fcmp_pp_output{
+              .output_pubkey = output_pubkey_384_cref(out.target),
+              .commitment    = commitment
+          };
+
+      outs.emplace_back(std::move(fcmp_pp_output));
+    }
+
+    return true;
+  }
+  //---------------------------------------------------------------
+  template<typename It, typename Func>
+  static bool fcmp_pp_outputs_template(const cryptonote::transaction &miner_tx,
+    It begin_txs_it,
+    It end_txs_it,
+    Func get_tx_ref,
+    size_t n_default_txs,
     const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
     std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
     std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs)
@@ -2047,46 +2076,61 @@ namespace cryptonote
     new_coinbase_outs.clear();
     new_default_outs.clear();
 
-    CHECK_AND_ASSERT_MES(miner_tx.is_coinbase(), false, "fcmp_pp_outputs: expected coinbase");
-    CHECK_AND_ASSERT_MES(has_fcmp_pp_outputs(miner_tx), false, "fcmp_pp_outputs: expected FCMP++ tx");
-
-    const auto setter = [&transparent_amount_commitments](const auto &tx, auto &outs)
-      -> bool
-    {
-      for (std::size_t i = 0; i < tx.vout.size(); ++i)
-      {
-        const auto &out = tx.vout[i];
-
-        crypto::ec_point_384 commitment;
-        CHECK_AND_ASSERT_MES(cryptonote::get_fcmp_pp_commitment(tx, i, transparent_amount_commitments, commitment),
-            false, "fcmp_pp_coinbase_outputs: failed to get tx commitment");
-
-        fcmp_pp::FcmpPpOutput fcmp_pp_output{
-                .output_pubkey = output_pubkey_384_cref(out.target),
-                .commitment    = commitment
-            };
-
-        outs.emplace_back(std::move(fcmp_pp_output));
-      }
-      return true;
-    };
-
     // Coinbase
+    CHECK_AND_ASSERT_MES(miner_tx.is_coinbase(), false, "fcmp_pp_outputs: expected coinbase");
     new_coinbase_outs.reserve(miner_tx.vout.size());
-    bool r = setter(miner_tx, new_coinbase_outs);
-    CHECK_AND_ASSERT_MES(r, false, "fcmp_pp_outputs: failed to set coinbase outs");
+    if (has_fcmp_pp_outputs(miner_tx))
+    {
+      bool r = set_fcmp_pp_outputs(miner_tx, transparent_amount_commitments, new_coinbase_outs);
+      CHECK_AND_ASSERT_MES(r, false, "fcmp_pp_outputs: failed to set coinbase outs");
+    }
 
     // Default txs
-    new_default_outs.reserve(txs.size() * 2);
-    for (const auto &tx_pair : txs)
+    new_default_outs.reserve(n_default_txs * FCMP_PLUS_PLUS_MAX_OUTPUTS);
+    for (It it = begin_txs_it; it != end_txs_it; ++it)
     {
-      const auto &tx = tx_pair.first;
+      const auto &tx = get_tx_ref(it);
       if (!has_fcmp_pp_outputs(tx))
         continue;
-      r = setter(tx, new_default_outs);
+      bool r = set_fcmp_pp_outputs(tx, transparent_amount_commitments, new_default_outs);
       CHECK_AND_ASSERT_MES(r, false, "fcmp_pp_outputs: failed to set default outs");
     }
 
     return true;
+  }
+
+  //---------------------------------------------------------------
+  bool fcmp_pp_outputs(const cryptonote::transaction &miner_tx,
+    const std::vector<std::pair<transaction, blobdata>> &txs,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs)
+  {
+    return fcmp_pp_outputs_template(miner_tx,
+        txs.begin(),
+        txs.end(),
+        [](const auto it) -> const transaction& { return it->first; },
+        txs.size(),
+        transparent_amount_commitments,
+        new_coinbase_outs,
+        new_default_outs
+      );
+  }
+  //---------------------------------------------------------------
+  bool fcmp_pp_outputs(const cryptonote::transaction &miner_tx,
+    const std::vector<transaction> &txs,
+    const std::unordered_map<uint64_t, crypto::ec_point_384> &transparent_amount_commitments,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_coinbase_outs,
+    std::vector<fcmp_pp::FcmpPpOutput> &new_default_outs)
+  {
+    return fcmp_pp_outputs_template(miner_tx,
+        txs.begin(),
+        txs.end(),
+        [](const auto it) -> const transaction& { return *it; },
+        txs.size(),
+        transparent_amount_commitments,
+        new_coinbase_outs,
+        new_default_outs
+      );
   }
 }

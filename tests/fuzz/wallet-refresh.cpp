@@ -835,13 +835,12 @@ BEGIN_SIMPLE_FUZZER()
 
     const bool trusted_daemon = fdp.ConsumeBool();
     const bool check_pool = fdp.ConsumeBool();
-    const bool try_incremental = fdp.ConsumeBool();
     uint64_t blocks_fetched = 0;
     bool received_money = false;
     bool refreshed = true;
     try
     {
-      wallet->refresh(trusted_daemon, 0, blocks_fetched, received_money, check_pool, try_incremental);
+      wallet->refresh(trusted_daemon, 0, blocks_fetched, received_money, check_pool);
     }
     catch (const std::exception &)
     {

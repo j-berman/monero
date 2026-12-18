@@ -146,6 +146,31 @@ public:
         std::vector<typename C2::Point> c2_last_hashes;
     };
 
+    // A path in the tree containing whole chunks at each layer
+    // - leaves contain a complete chunk of leaves, encoded as compressed ed25519 points
+    // - c1_layers[0] refers to the chunk of elems in the tree in the layer after leaves. The hash of the chunk of
+    //   leaves is 1 member of the c1_layers[0] chunk. The rest of c1_layers[0] is the chunk of elems that hash is in.
+    // - layers alternate between C1 and C2
+    // - c2_layers[0] refers to the chunk of elems in the tree in the layer after c1_layers[0]. The hash of the chunk
+    //   of c1_layers[0] is 1 member of the c2_layers[0] chunk. The rest of c2_layers[0] is the chunk of elems that hash
+    //   is in.
+    // - c1_layers[1] refers to the chunk of elems in the tree in the layer after c2_layers[0] etc.
+    struct Path final
+    {
+        std::vector<FcmpPpOutput> leaves;
+        std::vector<std::vector<typename C1::Point>> c1_layers;
+        std::vector<std::vector<typename C2::Point>> c2_layers;
+
+        void clear()
+        {
+            leaves.clear();
+            c1_layers.clear();
+            c2_layers.clear();
+        }
+
+        bool empty() const { return leaves.empty() && c1_layers.empty() && c2_layers.empty(); }
+    };
+
 //member functions
 public:
     // Flatten leaves
@@ -183,6 +208,10 @@ public:
 
     // Get the decompressed tree root from compressed encoding
     TreeRootShared get_tree_root_from_bytes(const std::size_t n_layers, const crypto::ec_point_384 &tree_root) const;
+
+    std::vector<crypto::ec_point_384> calc_hashes_from_path(const Path &path, const bool replace_last_hash = false) const;
+
+    TreeExtension path_to_tree_extension(const CompressedPath &path, const PathIndexes &path_idxs) const;
 
 private:
     // Multithreaded helper function to convert valid outputs to leaf tuples ready for insertion to the tree & db

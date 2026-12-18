@@ -3170,8 +3170,10 @@ bool simple_wallet::scan_tx(const std::vector<std::string> &args)
   m_in_manual_refresh.store(true);
   try {
     m_wallet->scan_tx(txids);
-  } catch (const tools::error::wont_reprocess_recent_txs_via_untrusted_daemon &e) {
+  } catch (const tools::error::wont_reprocess_txs_via_untrusted_daemon &e) {
     fail_msg_writer() << e.what() << ". Either connect to a trusted daemon by passing --trusted-daemon when starting the wallet, or use rescan_bc to rescan the chain.";
+  } catch (const tools::error::wont_scan_future_tx &e) {
+    fail_msg_writer() << e.what() << ". Either refresh the wallet, or restore the wallet from the current chain height and then scan.";
   } catch (const std::exception &e) {
     fail_msg_writer() << e.what();
   }
@@ -5980,10 +5982,7 @@ bool simple_wallet::refresh_main(uint64_t start_height, enum ResetType reset, bo
   {
     m_in_manual_refresh.store(true, std::memory_order_relaxed);
     const epee::scope_guard scope_exit_handler([&](){m_in_manual_refresh.store(false, std::memory_order_relaxed);});
-    // For manual refresh don't allow incremental checking of the pool: Because we did not process the txs
-    // for us in the pool during automatic refresh we could miss some of them if we checked the pool
-    // incrementally here
-    m_wallet->refresh(m_wallet->is_trusted_daemon(), start_height, fetched_blocks, received_money, true, false);
+    m_wallet->refresh(m_wallet->is_trusted_daemon(), start_height, fetched_blocks, received_money, true/*check_pool*/);
 
     if (reset == ResetSoftKeepKI)
     {
